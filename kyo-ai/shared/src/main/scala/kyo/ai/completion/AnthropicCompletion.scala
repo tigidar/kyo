@@ -33,7 +33,7 @@ private[completion] object AnthropicCompletion extends Completion:
         // OFFERED rather than forced (a forced tool_choice is incompatible with thinking), so the model reasons
         // and serializes the result in one turn. The interleaved-thinking beta `fetch` installs lets that turn
         // spend its full thinking budget instead of self-limiting to a shallow first guess.
-        fetch(config, Request(context, config, tools, resultSchema)).map(read(config, _))
+        fetch(config, Request(context, config, tools, resultSchema)).map(read(config, _, _))
     end apply
 
     // The reply's own termination vocabulary, decoded here and nowhere else.
@@ -48,8 +48,10 @@ private[completion] object AnthropicCompletion extends Completion:
             case Present(other) => Completion.StopReason.Other(other)
             case Absent         => Completion.StopReason.Completed
 
-    private def read(config: Config, response: Response)(using Frame): Completion.Reply < (LLM & Sync & Abort[AIGenException]) =
-        val calls = callsOf(response)
+    private def read(config: Config, response: Response, raw: RawReply)(using
+        Frame
+    ): Completion.Reply < (LLM & Sync & Abort[AIGenException]) =
+        val calls = Replay.attach(callsOf(response), raw.content)
         val stop  = stopReason(response.stop_reason)
         // What a ceiling stop MEANS is decided by the eval loop, not here: telling a usable reply apart needs
         // the tool payload, which belongs to the tool loop. The reason rides along so the policy is decided once.
@@ -86,7 +88,9 @@ private[completion] object AnthropicCompletion extends Completion:
                 Call(CallId(c.id.getOrElse("")), c.name.getOrElse(""), Json.encode(c.input.getOrElse(Structure.Value.Record(Chunk.empty))))
         }.to(Chunk)
 
-    private def fetch(config: Config, req: Request)(using Frame): Response < (LLM & Async & Abort[HttpException | AIGenException]) =
+    private def fetch(config: Config, req: Request)(using
+        Frame
+    ): (Response, RawReply) < (LLM & Async & Abort[HttpException | AIGenException]) =
         config.apiKey match
             case Absent =>
                 Abort.fail(AIMissingApiKeyException(config.modelName, config.provider.keyName))
@@ -102,9 +106,15 @@ private[completion] object AnthropicCompletion extends Completion:
                 val url = s"${config.apiUrl.stripSuffix("/")}/messages"
                 HttpClient.withConfig(_.timeout(config.timeout)) {
                     Completion.post(config, url, Json.encode(req), headers)
-                        .map(body =>
-                            Abort.get(Json.decode[Response](body).mapFailure(e => HttpJsonDecodeException(e.getMessage, "POST", url)))
-                        )
+                        .map { body =>
+                            // The typed view drives the reply; the raw view keeps every block as sent, for the replay.
+                            val decoded =
+                                for
+                                    typed <- Json.decode[Response](body)
+                                    raw   <- Json.decode[RawReply](body)
+                                yield (typed, raw)
+                            Abort.get(decoded.mapFailure(e => HttpJsonDecodeException(e.getMessage, "POST", url)))
+                        }
                 }
 
     // Streams over SSE: one fragment per delta the endpoint sends, so the stream advances while
@@ -192,6 +202,80 @@ private[completion] object AnthropicCompletion extends Completion:
         end match
     end parseDeltaArguments
 
+    /** The signed reasoning of a tool turn, kept so the next request can send it back.
+      *
+      * With extended thinking on, the Messages API refuses a request whose assistant turn with `tool_use`
+      * does not carry the turn's `thinking` / `redacted_thinking` blocks back unchanged (the signature covers
+      * them). The blocks are provider state, not transcript text: the reply's whole `content` array, as raw
+      * values, rides the `providerExtra` of the turn's FIRST call, and the encoder sends that array back as
+      * the assistant message's content. Kept only when the reply has a call and a reasoning block, so a turn
+      * without reasoning stays exactly as before. Another wire's `providerExtra` does not match the key and
+      * is ignored here.
+      */
+    private[completion] object Replay:
+
+        val key = "anthropic_content"
+
+        private val reasoningTypes = Set("thinking", "redacted_thinking")
+
+        def typeOf(block: Structure.Value): Maybe[String] =
+            field(block, "type").flatMap {
+                case Structure.Value.Str(t) => Present(t)
+                case _                      => Absent
+            }
+
+        private def field(value: Structure.Value, name: String): Maybe[Structure.Value] =
+            value match
+                case Structure.Value.Record(fields) => Maybe.fromOption(fields.collectFirst { case (`name`, v) => v })
+                case _                              => Absent
+
+        def isReasoning(block: Structure.Value): Boolean = typeOf(block).exists(reasoningTypes.contains)
+
+        /** The first call carries the reply's raw content when that content holds a reasoning block. */
+        def attach(calls: Chunk[Call], content: List[Structure.Value]): Chunk[Call] =
+            calls.headMaybe match
+                case Present(first) if content.exists(isReasoning) =>
+                    val extra = Structure.Value.Record(Chunk(key -> Structure.Value.Sequence(Chunk.from(content))))
+                    first.copy(providerExtra = Present(extra)) +: calls.drop(1)
+                case _ => calls
+
+        /** The raw content an assistant turn kept, read off its first call. */
+        def kept(calls: Chunk[Call]): Maybe[List[Structure.Value]] =
+            calls.headMaybe.flatMap(_.providerExtra).flatMap(field(_, key)).flatMap {
+                case Structure.Value.Sequence(blocks) => Present(blocks.toList)
+                case _                                => Absent
+            }
+
+        /** The `tool_use` ids of raw content, in order. */
+        def toolUseIds(blocks: List[Structure.Value]): List[String] =
+            blocks.filter(b => typeOf(b).contains("tool_use")).flatMap(b =>
+                field(b, "id") match
+                    case Present(Structure.Value.Str(id)) => List(id)
+                    case _                                => Nil
+            )
+
+        /** The text of raw content, concatenated the way `read` builds the message text. */
+        def textOf(blocks: List[Structure.Value]): String =
+            blocks.filter(b => typeOf(b).contains("text")).map(b =>
+                field(b, "text") match
+                    case Present(Structure.Value.Str(t)) => t
+                    case _                               => ""
+            ).mkString("")
+
+        /** The content blocks of an assistant turn.
+          *
+          * The kept content goes back verbatim when the turn still says what the reply said (same text, same
+          * calls in order): a block rebuilt through the typed DTO would lose every field it does not name, and
+          * the API refuses a modified block. A turn that was changed since keeps the reasoning blocks first,
+          * unchanged, then the rebuilt text and `tool_use` blocks. A turn that kept nothing is rebuilt as before.
+          */
+        def blocks(content: String, calls: Chunk[Call], rebuilt: List[Structure.Value]): List[Structure.Value] =
+            kept(calls) match
+                case Present(raw) if toolUseIds(raw) == calls.map(_.id.id).toList && textOf(raw) == content => raw
+                case Present(raw) => raw.filter(isReasoning) ++ rebuilt
+                case Absent       => rebuilt
+    end Replay
+
     private object internal:
 
         case class Content(
@@ -206,10 +290,18 @@ private[completion] object AnthropicCompletion extends Completion:
             // Extended-thinking reply blocks ({"type":"thinking","thinking":...,"signature":...}); decoded so
             // the reply parses, then ignored by `read` (the reasoning is not surfaced as a transcript message).
             thinking: Maybe[String] = Absent,
-            signature: Maybe[String] = Absent
+            signature: Maybe[String] = Absent,
+            // The opaque payload of a `redacted_thinking` block.
+            data: Maybe[String] = Absent
         ) derives Schema
         case class Source(`type`: String, media_type: String, data: String) derives Schema
-        case class Message(role: String, content: List[Content]) derives Schema
+        // Blocks are raw values so a kept assistant turn goes back byte for byte; the typed blocks are
+        // lowered through `block`, which writes the same JSON `Content` always wrote.
+        case class Message(role: String, content: List[Structure.Value]) derives Schema
+        object Message:
+            def typed(role: String, content: List[Content])(using Frame): Message = Message(role, content.map(block))
+
+        def block(content: Content)(using Frame): Structure.Value = Structure.encode(content)
         // strict = true enables Anthropic structured outputs: token-level constrained decoding against the
         // input_schema. Strict mode requires the schema in all-required / additionalProperties:false form, so
         // input_schema is carried as a raw Structure.Value (the strict-transformed schema for the forced
@@ -271,6 +363,8 @@ private[completion] object AnthropicCompletion extends Completion:
             stop_sequence: Maybe[String],
             usage: Maybe[Usage]
         ) derives Schema
+        // The same reply body, its content blocks undecoded.
+        case class RawReply(content: List[Structure.Value]) derives Schema
 
         object Request:
             def apply(
@@ -300,7 +394,7 @@ private[completion] object AnthropicCompletion extends Completion:
                 val mapped =
                     body.map {
                         case UserMessage(content, Present(image)) =>
-                            Message(
+                            Message.typed(
                                 Role.User.name,
                                 List(
                                     Content("text", text = Present(content)),
@@ -308,10 +402,9 @@ private[completion] object AnthropicCompletion extends Completion:
                                 )
                             )
                         case UserMessage(content, _) =>
-                            Message(Role.User.name, List(Content("text", text = Present(content))))
+                            Message.typed(Role.User.name, List(Content("text", text = Present(content))))
                         case AssistantMessage(content, calls) =>
-                            Message(
-                                Role.Assistant.name,
+                            val rebuilt =
                                 List(Content("text", text = Present(content))).filter(_.text.exists(_.nonEmpty))
                                     ++ calls.map(call =>
                                         Content(
@@ -321,17 +414,20 @@ private[completion] object AnthropicCompletion extends Completion:
                                             input = Json.decode[Structure.Value](call.arguments).toMaybe
                                         )
                                     ).toList
-                            )
+                            Message(Role.Assistant.name, Replay.blocks(content, calls, rebuilt.map(block)))
                         case ToolMessage(callId, content) =>
-                            Message(
+                            Message.typed(
                                 Role.User.name,
                                 List(Content("tool_result", tool_use_id = Present(callId.id), content = Present(content)))
                             )
                         case SystemMessage(content) =>
                             // Residual only: the transform converts every non-leading system message, so this
                             // fires just for a system message not at the start (no leading system prompt to lift).
-                            Message(Role.User.name, List(Content("text", text = Present(systemReminder(content)))))
+                            Message.typed(Role.User.name, List(Content("text", text = Present(systemReminder(content)))))
                     }.toList
+                        // An assistant turn with nothing to send (a reply that held reasoning only) is left out:
+                        // the API refuses an empty content list, and reasoning outside a tool turn needs no replay.
+                        .filter(_.content.nonEmpty)
                 // Anthropic rejects consecutive same-role messages, so merge adjacent ones (e.g. the separate user
                 // messages from parallel tool results) by concatenating their content blocks into one message.
                 val messages =

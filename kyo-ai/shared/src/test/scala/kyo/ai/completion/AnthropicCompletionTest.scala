@@ -824,4 +824,159 @@ class AnthropicCompletionTest extends kyo.test.Test[Any]:
         }
     }
 
+    // --- AGT-0200: the signed reasoning of a tool turn goes back with the tool result ---
+
+    private def toolTurnBody(blocks: String*): String =
+        s"""{"id":"m1","content":[${blocks.mkString(
+                ","
+            )}],"model":"m","role":"assistant","stop_reason":"tool_use","stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":5}}"""
+
+    private def fieldOf(value: Structure.Value, name: String): Structure.Value =
+        value match
+            case Structure.Value.Record(fields) =>
+                fields.collectFirst { case (`name`, v) => v }.getOrElse(sys.error(s"no field $name in $value"))
+            case other => sys.error(s"not a record: $other")
+
+    private def elementsOf(value: Structure.Value): List[Structure.Value] =
+        value match
+            case Structure.Value.Sequence(elements) => elements.toList
+            case other                              => sys.error(s"not a sequence: $other")
+
+    /** The `messages` of a captured request body. */
+    private def messagesOf(body: String): List[Structure.Value] =
+        Json.decode[Structure.Value](body) match
+            case Result.Success(v) => elementsOf(fieldOf(v, "messages"))
+            case other             => sys.error(s"request body does not decode: $other")
+
+    /** The content blocks of one message, each written back to JSON. */
+    private def blocksOf(message: Structure.Value): List[String] =
+        elementsOf(fieldOf(message, "content")).map(Json.encode(_))
+
+    /** Runs one turn that answers `reply`, adds the tool results of its calls (in order), and returns the
+      * reply's assistant message and the body of the request that follows.
+      */
+    private def replayed(reply: String, results: List[(String, String)])(using Frame) =
+        TestCompletionServer.run { server =>
+            val config  = keyedConfig(server.baseUrl)
+            val opening = Context.empty.userMessage("use the tool")
+            server.enqueueBody(reply).andThen(server.enqueueBody(minimalAnthropicBody("done"))).andThen {
+                LLM.run(config) {
+                    AnthropicCompletion(config, opening, Chunk.empty).map { first =>
+                        val assistant = first.messages.collect { case m: AssistantMessage => m }.head
+                        val next      =
+                            results.foldLeft(first.messages.foldLeft(opening)(_.add(_))) { case (ctx, (id, out)) =>
+                                ctx.toolMessage(CallId(id), out)
+                            }
+                        AnthropicCompletion(config, next, Chunk.empty).andThen(
+                            server.captured.map(caps => (assistant, caps(1).body))
+                        )
+                    }
+                }
+            }
+        }
+
+    val signedThinking = """{"type":"thinking","thinking":"the tool answers it","signature":"s"}"""
+    val toolUse1       = """{"type":"tool_use","id":"t1","name":"my_tool","input":{"x":1}}"""
+    val toolUse2       = """{"type":"tool_use","id":"t2","name":"my_tool","input":{"x":2}}"""
+
+    "a tool turn under thinking replays the signed thinking block first, unchanged" in {
+        replayed(toolTurnBody(signedThinking, toolUse1), List("t1" -> "42")).map { (assistant, body) =>
+            assert(assistant.content == "", s"reasoning is never transcript text: ${assistant.content}")
+            assert(assistant.calls.map(_.id) == Chunk(CallId("t1")))
+            val messages = messagesOf(body)
+            assert(messages.size == 3, s"user, assistant, tool result: $body")
+            assert(fieldOf(messages(1), "role") == Structure.Value.Str("assistant"))
+            assert(blocksOf(messages(1)) == List(signedThinking, toolUse1), s"content.0 must be the signed block: $body")
+            assert(blocksOf(messages(2)).head.contains("\"tool_result\""), body)
+        }
+    }
+
+    "an omitted-display thinking block is replayed with its empty text" in {
+        val omitted = """{"type":"thinking","thinking":"","signature":"sig-omitted"}"""
+        replayed(toolTurnBody(omitted, toolUse1), List("t1" -> "42")).map { (_, body) =>
+            assert(blocksOf(messagesOf(body)(1)) == List(omitted, toolUse1), body)
+        }
+    }
+
+    "a redacted_thinking block is replayed with its data" in {
+        val redacted = """{"type":"redacted_thinking","data":"EmwKAhgBEgy3va3pzix"}"""
+        replayed(toolTurnBody(redacted, toolUse1), List("t1" -> "42")).map { (_, body) =>
+            assert(blocksOf(messagesOf(body)(1)) == List(redacted, toolUse1), body)
+        }
+    }
+
+    "one thinking block ahead of two tool_use blocks rides the first call and goes back once" in {
+        val text = """{"type":"text","text":"calling both","citations":[]}"""
+        replayed(toolTurnBody(signedThinking, text, toolUse1, toolUse2), List("t1" -> "1", "t2" -> "2")).map { (assistant, body) =>
+            assert(assistant.content == "calling both")
+            assert(assistant.calls.map(_.id) == Chunk(CallId("t1"), CallId("t2")))
+            assert(assistant.calls(0).providerExtra.nonEmpty, "the first call keeps the turn's blocks")
+            assert(assistant.calls(1).providerExtra.isEmpty, "only the first call keeps them")
+            val messages = messagesOf(body)
+            // Verbatim: the text block keeps the field the typed DTO does not name.
+            assert(blocksOf(messages(1)) == List(signedThinking, text, toolUse1, toolUse2), body)
+            assert(messages.size == 3, s"the two tool results are one user message: $body")
+            assert(blocksOf(messages(2)).count(_.contains("\"tool_result\"")) == 2, body)
+        }
+    }
+
+    "a reply with reasoning only sends no empty assistant message" in {
+        TestCompletionServer.run { server =>
+            val config = keyedConfig(server.baseUrl)
+            val reply  =
+                s"""{"id":"m1","content":[$signedThinking],"model":"m","role":"assistant","stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":5}}"""
+            server.enqueueBody(reply).andThen(server.enqueueBody(minimalAnthropicBody("done"))).andThen {
+                LLM.run(config) {
+                    val opening = Context.empty.userMessage("think")
+                    AnthropicCompletion(config, opening, Chunk.empty).map { first =>
+                        val next = first.messages.foldLeft(opening)(_.add(_)).userMessage("now answer")
+                        AnthropicCompletion(config, next, Chunk.empty).andThen(server.captured)
+                    }
+                }.map { caps =>
+                    val messages = messagesOf(caps(1).body)
+                    assert(messages.forall(m => elementsOf(fieldOf(m, "content")).nonEmpty), caps(1).body)
+                    assert(!messages.exists(m => fieldOf(m, "role") == Structure.Value.Str("assistant")), caps(1).body)
+                }
+            }
+        }
+    }
+
+    "a tool turn without reasoning keeps no provider state and is rebuilt as before" in {
+        replayed(toolTurnBody(toolUse1), List("t1" -> "42")).map { (assistant, body) =>
+            assert(assistant.calls.head.providerExtra.isEmpty)
+            assert(blocksOf(messagesOf(body)(1)) == List(toolUse1), body)
+        }
+    }
+
+    "a kept turn whose calls changed since sends the reasoning blocks first, then the rebuilt blocks" in {
+        replayed(toolTurnBody(signedThinking, toolUse1, toolUse2), Nil).map { (assistant, _) =>
+            val changed = AssistantMessage("", assistant.calls.take(1))
+            TestCompletionServer.run { server =>
+                val config = keyedConfig(server.baseUrl)
+                val ctx    = Context.empty.userMessage("use the tool").add(changed).toolMessage(CallId("t1"), "42")
+                server.enqueueBody(minimalAnthropicBody("done")).andThen {
+                    LLM.run(config)(AnthropicCompletion(config, ctx, Chunk.empty)).andThen(server.captured)
+                }.map { caps =>
+                    assert(blocksOf(messagesOf(caps.head.body)(1)) == List(signedThinking, toolUse1), caps.head.body)
+                }
+            }
+        }
+    }
+
+    "a call's providerExtra from another wire is ignored by this encoder" in {
+        TestCompletionServer.run { server =>
+            val config = keyedConfig(server.baseUrl)
+            val extra  = Structure.Value.Record(Chunk("google" -> Structure.Value.Str("token")))
+            val ctx    = Context.empty
+                .userMessage("use the tool")
+                .assistantMessage("", Chunk(Call(CallId("t1"), "my_tool", """{"x":1}""", Present(extra))))
+                .toolMessage(CallId("t1"), "42")
+            server.enqueueBody(minimalAnthropicBody("done")).andThen {
+                LLM.run(config)(AnthropicCompletion(config, ctx, Chunk.empty)).andThen(server.captured)
+            }.map { caps =>
+                assert(blocksOf(messagesOf(caps.head.body)(1)) == List(toolUse1), caps.head.body)
+            }
+        }
+    }
+
 end AnthropicCompletionTest
