@@ -1177,4 +1177,102 @@ class AnthropicCompletionTest extends kyo.test.Test[Any]:
         assert(Config.ForcedToolChoice.Honored.forces(reasoningActive = true))
     }
 
+    // --- AGT-0205: the request asks for a cache, and each round's body starts with the last one's ---
+
+    /** A top-level field of a request body, decoded. */
+    private def topLevel(body: String, name: String): Maybe[Structure.Value] =
+        Json.decode[Structure.Value](body) match
+            case Result.Success(Structure.Value.Record(fields)) => Maybe.fromOption(fields.collectFirst { case (`name`, v) => v })
+            case other                                          => sys.error(s"request body is not a record: $other")
+
+    private val ephemeral = Structure.Value.Record(Chunk("type" -> Structure.Value.Str("ephemeral")))
+
+    "opus_4_8 asks for the automatic cache at the top level, on the plain and the streaming request" in {
+        assert(Config.Anthropic.opus_4_8.promptCaching, "on by default for the Anthropic entries")
+        offBody(Config.Anthropic.opus_4_8).map { body =>
+            assert(body.contains("\"cache_control\":{\"type\":\"ephemeral\"}"), body)
+            assert(topLevel(body, "cache_control") == Present(ephemeral), s"a top-level field, not a block's: $body")
+            assert(body.split("\"cache_control\"").length - 1 == 1, s"one breakpoint, placed by the API: $body")
+        }.andThen {
+            AnthropicCompletion.streamRequest(
+                Config.Anthropic.opus_4_8.apiKey("test-key"),
+                Context.empty.userMessage("hi"),
+                Json.jsonSchema[String],
+                Chunk.empty
+            ).map { req =>
+                assert(topLevel(req.body, "cache_control") == Present(ephemeral), req.body)
+                assert(topLevel(req.body, "stream") == Present(Structure.Value.Bool(true)), req.body)
+            }
+        }
+    }
+
+    "opus_4_8.disablePromptCaching sends no cache_control key, and nothing else changes" in {
+        offBody(Config.Anthropic.opus_4_8).map { on =>
+            offBody(Config.Anthropic.opus_4_8.disablePromptCaching).map { off =>
+                assert(!off.contains("\"cache_control\""), off)
+                assert(off == on.replace(",\"cache_control\":{\"type\":\"ephemeral\"}", ""), s"on: $on\noff: $off")
+            }
+        }.andThen {
+            offBody(Config.Anthropic.opus_4_8.disablePromptCaching.enablePromptCaching).map { body =>
+                assert(topLevel(body, "cache_control") == Present(ephemeral), body)
+            }
+        }
+    }
+
+    case class LookupInput(q: String) derives Schema
+
+    "a two-round tool loop: round 2's messages begin with round 1's, and system and tools are equal" in {
+        TestCompletionServer.run { server =>
+            val config = Config.Anthropic.opus_4_8.apiKey("test-key").apiUrl(server.baseUrl)
+            val lookup = Tool.init[LookupInput]("lookup", "looks a word up")(in => in.q.length)
+            val call   =
+                toolTurnBody(signedThinking, """{"type":"tool_use","id":"t1","name":"lookup","input":{"q":"kyo"}}""")
+            val result =
+                """{"id":"m2","content":[{"type":"tool_use","id":"r1","name":"result_tool","input":{"resultValue":3}}],"model":"m","role":"assistant","stop_reason":"tool_use","stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":5}}"""
+            server.enqueueBody(call).andThen(server.enqueueBody(result)).andThen {
+                LLM.run(config) {
+                    AI.enable(Prompt.init("You answer with the lookup's result.")) {
+                        AI.enable(lookup)(AI.gen[Int]("how long is the word kyo?"))
+                    }
+                }.map { answer =>
+                    server.captured.map { caps =>
+                        assert(answer == 3, s"the loop ends on the result: $answer")
+                        assert(caps.size == 2, s"two rounds: ${caps.map(_.body)}")
+                        val (b1, b2) = (caps(0).body, caps(1).body)
+                        val (m1, m2) = (messagesOf(b1), messagesOf(b2))
+                        assert(m2.size > m1.size, s"round 2 appends the tool turn:\n$b1\n$b2")
+                        assert(m2.take(m1.length) == m1, s"round 2 begins with round 1's messages:\n$b1\n$b2")
+                        assert(topLevel(b1, "system").nonEmpty, b1)
+                        assert(topLevel(b2, "system") == topLevel(b1, "system"), s"system:\n$b1\n$b2")
+                        assert(topLevel(b1, "tools").nonEmpty, b1)
+                        assert(topLevel(b2, "tools") == topLevel(b1, "tools"), s"tools:\n$b1\n$b2")
+                        // The cached prefix in bytes: what the API hashes is the encoded prefix, not the decoded one.
+                        assert(
+                            m1.map(Json.encode(_)) == m2.take(m1.length).map(Json.encode(_)),
+                            s"the same bytes:\n$b1\n$b2"
+                        )
+                        assert(topLevel(b2, "cache_control") == Present(ephemeral), b2)
+                    }
+                }
+            }
+        }
+    }
+
+    "usage with cache traffic: read 900, creation 100, input 10 is an input total of 1010, 900 of it cached" in {
+        TestCompletionServer.run { server =>
+            val config = keyedConfig(server.baseUrl)
+            val body   =
+                """{"id":"msg-1","content":[{"type":"text","text":"ok"}],"model":"m","role":"assistant","stop_reason":"end_turn","stop_sequence":null,""" +
+                    """"usage":{"input_tokens":10,"output_tokens":7,"cache_read_input_tokens":900,"cache_creation_input_tokens":100}}"""
+            server.enqueueBody(body).andThen {
+                LLM.run(config) {
+                    AnthropicCompletion(config, Context.empty.userMessage("hi"), Chunk.empty, Absent)
+                }.map { reply =>
+                    assert(reply.usage.inputTokens == 1010L, s"got ${reply.usage}")
+                    assert(reply.usage.cachedInputTokens == Present(900L), s"got ${reply.usage}")
+                }
+            }
+        }
+    }
+
 end AnthropicCompletionTest

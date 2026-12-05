@@ -39,6 +39,7 @@ class ConfigTest extends kyo.test.Test[Any]:
         assert(cfg.meter eq Meter.Noop)
         assert(cfg.temperature.isEmpty)
         assert(cfg.reasoningEnabled, "reasoning is ON by default")
+        assert(cfg.promptCaching, "prompt caching is ON by default on the Anthropic default")
         // An untouched config STATES no amount. That is what lets an inexpressible statement warn:
         // a default that stated 12000 would be indistinguishable from a caller who asked for 12000,
         // so every warning would fire on every untouched config and none would mean anything.
@@ -253,6 +254,34 @@ class ConfigTest extends kyo.test.Test[Any]:
             }
         }
         succeed
+    }
+
+    "prompt caching defaults on for every Anthropic entry and off for every other provider's" in {
+        Config.Provider.all.foreach { p =>
+            assert(p.promptCaching == (p eq Config.Anthropic), s"${p.name}: the provider default")
+            p.entries.foreach { entry =>
+                assert(entry.promptCaching == p.promptCaching, s"${p.name}/${entry.modelName}: the entry takes its provider's default")
+            }
+        }
+        val opus = Config.Anthropic.opus_4_8
+        assert(!opus.disablePromptCaching.promptCaching, "disablePromptCaching is the opt-out")
+        assert(opus.disablePromptCaching.enablePromptCaching.promptCaching, "and enablePromptCaching the opt-in")
+        assert(Config.OpenAI.default.enablePromptCaching.promptCaching, "the switch is the caller's on every provider")
+        // `model` switches provider, so the switch goes to the new provider's default, as `apiUrl` does.
+        val reAimed =
+            opus.model(Config.OpenAI, "gpt-x", 1000, Config.OutputMaximum.Verified(100), Config.ReasoningEncoding.Unavailable, true, false)
+        assert(!reAimed.promptCaching, "re-aimed at OpenAI: off")
+        val back = reAimed.model(
+            Config.Anthropic,
+            "claude-x",
+            1000,
+            Config.OutputMaximum.Verified(100),
+            Config.ReasoningEncoding.Unavailable,
+            true,
+            false
+        )
+        assert(back.promptCaching, "re-aimed at Anthropic: on")
+        assert(opus.modelName("claude-opus-4-8-snapshot").promptCaching, "modelName keeps the provider and the switch")
     }
 
     "default auto-selects the keyed provider via kyo.System and fills its key" in {

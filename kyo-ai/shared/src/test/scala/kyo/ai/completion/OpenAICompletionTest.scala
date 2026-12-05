@@ -809,4 +809,15 @@ class OpenAICompletionTest extends kyo.test.Test[Any]:
         assert(OpenAICompletion.parseDeltaArguments("not a streaming chunk").isFailure)
     }
 
+    "AGT-0205: an OpenAI entry's body carries no cache_control, whatever the prompt-caching switch says" in {
+        val ctx = Context.empty.systemMessage("be brief").userMessage("q")
+        val off = keyedConfig("http://127.0.0.1:9")
+        assert(!off.promptCaching, "off by default outside the Anthropic provider")
+        OpenAICompletion.streamRequest(off, ctx, Json.jsonSchema[String], Chunk.empty).map { plain =>
+            OpenAICompletion.streamRequest(off.enablePromptCaching, ctx, Json.jsonSchema[String], Chunk.empty).map { asked =>
+                assert(!plain.body.contains("cache_control") && asked.body == plain.body, s"${plain.body}\n${asked.body}")
+            }
+        }
+    }
+
 end OpenAICompletionTest

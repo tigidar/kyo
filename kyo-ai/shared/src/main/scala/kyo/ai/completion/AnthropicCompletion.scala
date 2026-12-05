@@ -342,6 +342,9 @@ private[completion] object AnthropicCompletion extends Completion:
         case class Thinking(`type`: String, budget_tokens: Maybe[Int] = Absent) derives Schema
         // The reply's depth on an adaptive entry that declares effort levels (`{"effort":"medium"}`).
         case class OutputConfig(effort: Maybe[String] = Absent) derives Schema
+        // The top-level, automatic form of prompt caching: the API places the breakpoint at the end of the
+        // cacheable prefix itself, so no block carries its own.
+        case class CacheControl(`type`: String = "ephemeral") derives Schema
         case class Request(
             model: String,
             messages: List[Message],
@@ -352,6 +355,7 @@ private[completion] object AnthropicCompletion extends Completion:
             tool_choice: Maybe[ToolChoice] = Absent,
             thinking: Maybe[Thinking] = Absent,
             output_config: Maybe[OutputConfig] = Absent,
+            cache_control: Maybe[CacheControl] = Absent,
             stream: Maybe[Boolean] = Absent
         ) derives Schema
         case class Usage(
@@ -550,6 +554,11 @@ private[completion] object AnthropicCompletion extends Completion:
                 // Effort rides only where the entry is adaptive and declares its levels, on and off alike: it
                 // is the depth of the whole reply, not an activation.
                 val outputConfig = config.resolvedEffort.map(effort => OutputConfig(Present(effort)))
+                // The cache request. It pays only while each round's body begins with the previous round's
+                // `system`, `tools` and `messages`: everything above is a function of the context and the
+                // config alone (tools in the caller's order, adjacent messages merged the same way, the same
+                // reminder wrapper), so a round that appends to the context appends to the body.
+                val cacheControl = Maybe.when(config.promptCaching)(CacheControl())
                 Request(
                     config.modelName,
                     messages,
@@ -559,7 +568,8 @@ private[completion] object AnthropicCompletion extends Completion:
                     toolDefs,
                     toolChoice,
                     thinking,
-                    outputConfig
+                    outputConfig,
+                    cacheControl
                 )
             end apply
 

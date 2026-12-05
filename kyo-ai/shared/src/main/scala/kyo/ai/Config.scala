@@ -94,7 +94,11 @@ final case class Config private (
     // The effort levels this entry's wire reads from `output_config.effort`, and the one sent when the caller
     // states none. A model fact like `modelReasoning`, read only where that encoding is `Adaptive`: there the
     // depth of reasoning is set by effort alone, and a level word from `reasoningLevel` selects it.
-    modelEffort: Maybe[Config.Effort] = Absent
+    modelEffort: Maybe[Config.Effort] = Absent,
+    // Whether the request asks the provider to cache its prefix. A caller's switch with a provider default
+    // (on where the wire reads it, see `Config.Provider.promptCaching`); only a wire that has a cache field
+    // reads it, so it is inert elsewhere.
+    promptCaching: Boolean = false
 ):
     def apiUrl(url: String): Config                   = copy(apiUrl = url)
     def apiKey(key: Secret): Config                   = copy(apiKey = Present(key))
@@ -157,6 +161,17 @@ final case class Config private (
       * worse, ignored while the model keeps reasoning.
       */
     def reasoningOff(off: Config.ReasoningOff): Config = copy(reasoningOff = off)
+
+    /** Asks the provider to cache the request's prefix, so the next round of a tool loop, which sends
+      * that prefix again, reads it from the cache instead of paying for it in full.
+      *
+      * On by default where the provider's wire has the field (see [[Config.Provider.promptCaching]]); a
+      * wire without one ignores it, so the switch stays harmless on a config re-aimed across providers.
+      */
+    def enablePromptCaching: Config = copy(promptCaching = true)
+
+    /** Sends no cache request: every round pays its whole input at the plain price. */
+    def disablePromptCaching: Config = copy(promptCaching = false)
 
     /** Re-declares whether this config's endpoint refuses a forced tool choice while reasoning is active,
       * needed alongside `reasoningOff` when a re-aimed config's endpoint differs on the pairing.
@@ -337,8 +352,8 @@ final case class Config private (
       * accepts a temperature. Nothing is inferred from the name, so a model no catalog lists is usable
       * by stating what it supports.
       *
-      * This switches provider, so it also resets `apiUrl` to that provider's base URL. Re-apply `apiUrl`
-      * afterwards when pointing at a proxy or a local endpoint. To keep this config's provider and facts
+      * This switches provider, so it also resets `apiUrl` to that provider's base URL and `promptCaching` to
+      * that provider's default. Re-apply `apiUrl` afterwards when pointing at a proxy or a local endpoint. To keep this config's provider and facts
       * and only change which id rides the wire, use `modelName`.
       */
     def model(
@@ -375,7 +390,8 @@ final case class Config private (
             forcedToolChoice = forcedToolChoice.getOrElse(provider.forcedToolChoice),
             systemInstructions = systemInstructions.getOrElse(provider.systemInstructions),
             invalidToolCalls = invalidToolCalls.getOrElse(provider.invalidToolCalls),
-            modelEffort = effort
+            modelEffort = effort,
+            promptCaching = provider.promptCaching
         )
 
     /** Re-declares which request field this config's endpoint reads the output ceiling from.
@@ -522,7 +538,8 @@ object Config:
             forcedToolChoice.getOrElse(provider.forcedToolChoice),
             systemInstructions.getOrElse(provider.systemInstructions),
             invalidToolCalls.getOrElse(provider.invalidToolCalls),
-            modelEffort = effort
+            modelEffort = effort,
+            promptCaching = provider.promptCaching
         )
 
     /** A model's maximum output tokens, and whether that number is known or stood in for.
@@ -763,6 +780,9 @@ object Config:
       *   7. An image content part: accepted, or refused (`acceptsImages = false`)?
       *   8. An over-large ceiling ask: does the refusal name a real output bound (`Verified`), or does it
       *      validate a parameter / restate the context window / accept anything (`Unverified`)?
+      *
+      * `promptCaching` is the default of [[Config.promptCaching]] for the provider's entries: `true` only
+      * where the provider's wire sends a cache request.
       */
     abstract class Provider(
         val name: String,
@@ -774,7 +794,8 @@ object Config:
         val systemInstructions: SystemMessages = SystemMessages.AllDelivered,
         val invalidToolCalls: InvalidToolCalls = InvalidToolCalls.Returned,
         val forcedToolChoice: ForcedToolChoice = ForcedToolChoice.Honored,
-        val usesApiKey: Boolean = true
+        val usesApiKey: Boolean = true,
+        val promptCaching: Boolean = false
     ):
         val orgKey: String = keyName + "_ORG"
         def default: Config
@@ -828,7 +849,10 @@ object Config:
             forcedToolChoice = ForcedToolChoice.RefusedWhileReasoning,
             // One out-of-band system slot: the leading system run merges into it and later system
             // messages arrive as user turns, the shared transform's job, not this impl's.
-            systemInstructions = SystemMessages.FirstOnly
+            systemInstructions = SystemMessages.FirstOnly,
+            // The top-level `cache_control`: the API places the breakpoint at the end of the cacheable
+            // prefix, so each round of a tool loop reads the previous round's prefix from the cache.
+            promptCaching = true
         ):
         // The `output_config.effort` words of the adaptive entries (API reference 2026-11, not measured).
         private val effortLevels: Chunk[String] = Chunk("low", "medium", "high", "xhigh", "max")
