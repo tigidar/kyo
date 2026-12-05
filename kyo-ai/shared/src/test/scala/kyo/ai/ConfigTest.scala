@@ -578,9 +578,66 @@ class ConfigTest extends kyo.test.Test[Any]:
                             s"${provider.name}/${entry.modelName} defaults to '$default', not in ${values.mkString(", ")}"
                         )
                     case _ => ()
+                end match
+                // The same slip on an effort default would be refused the same way: the effort set is closed.
+                entry.modelEffort.foreach { effort =>
+                    assert(
+                        effort.values.contains(effort.default),
+                        s"${provider.name}/${entry.modelName} defaults to effort '${effort.default}', not in ${effort.values.mkString(", ")}"
+                    )
+                }
             }
         }
-        succeed("every graded default is a member of its values")
+        succeed("every graded and effort default is a member of its values")
+    }
+
+    "every Anthropic entry names its model, and the four current models are listed with their facts" in {
+        Config.Anthropic.entries.foreach(entry => assert(entry.modelName.nonEmpty, s"an entry without a model name: $entry"))
+        assert(Config.Anthropic.entries.size == 9, s"${Config.Anthropic.entries.map(_.modelName)}")
+        val current = Chunk(
+            Config.Anthropic.opus_5_5   -> ("claude-opus-5-5", Config.ForcedToolChoice.Refused, "medium"),
+            Config.Anthropic.sonnet_5_5 -> ("claude-sonnet-5-5", Config.ForcedToolChoice.Refused, "high"),
+            Config.Anthropic.haiku_5_5  -> ("claude-haiku-5-5", Config.ForcedToolChoice.RefusedWhileReasoning, "medium"),
+            Config.Anthropic.fable_5_2  -> ("claude-fable-5-2", Config.ForcedToolChoice.Refused, "high")
+        )
+        current.foreach { case (entry, (name, forced, default)) =>
+            assert(Config.Anthropic.entries.contains(entry), name)
+            assert(entry.modelName == name)
+            assert(entry.modelReasoning == Config.ReasoningEncoding.Adaptive, name)
+            assert(entry.forcedToolChoice == forced, name)
+            assert(entry.modelEffort.map(_.default) == Present(default), name)
+            assert(entry.modelContextWindow == 1000000 && entry.modelMaxOutputTokens == 128000, name)
+            assert(!entry.modelAcceptsTemperature && entry.modelAcceptsImages, name)
+        }
+        // The budget-taking entries declare no effort, so the wire sends none there.
+        assert(Config.Anthropic.sonnet_4_6.modelEffort == Absent && Config.Anthropic.haiku_4_5.modelEffort == Absent)
+        assert(Config.Anthropic.sonnet_4_6.resolvedEffort == Absent)
+        assert(Config.Anthropic.default.modelName == "claude-opus-4-8", "the default entry is unchanged")
+    }
+
+    "an effort level resolves against the entry: a declared word rides, any other the default, with a warning" in {
+        val opus = Config.Anthropic.opus_4_8
+        assert(opus.resolvedEffort == Present("high"))
+        assert(opus.reasoningLevel("low").resolvedEffort == Present("low"))
+        assert(opus.reasoningLevel("low").reasoningMismatch == Absent)
+        val unknown = opus.reasoningLevel("none")
+        assert(unknown.resolvedEffort == Present("high"))
+        assert(unknown.reasoningMismatch.exists(_.contains("'high' is sent instead")), s"${unknown.reasoningMismatch}")
+        // A budget on an effort entry is reported, and the default effort rides.
+        val budget = opus.reasoningBudget(9000)
+        assert(budget.reasoningMismatch.isDefined)
+        assert(budget.resolvedEffort == Present("high"))
+        // `model` resets the fact with the others, so a re-aimed config carries no stale levels.
+        val reaimed = Config.Anthropic.opus_5_5.model(
+            Config.Anthropic,
+            "claude-other",
+            contextWindow = 200000,
+            outputMaximum = Config.OutputMaximum.Verified(64000),
+            reasoning = Config.ReasoningEncoding.Adaptive,
+            acceptsTemperature = false,
+            acceptsImages = true
+        )
+        assert(reaimed.modelEffort == Absent && reaimed.resolvedEffort == Absent)
     }
 
     "a rendered config masks the key: toString and productIterator print Secret(****)" in {

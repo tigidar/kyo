@@ -1098,4 +1098,83 @@ class AnthropicCompletionTest extends kyo.test.Test[Any]:
         }
     }
 
+    // --- AGT-0204: effort, a wire that never forces, and the current models ---
+
+    "opus_5_5 with tools sends adaptive thinking, its default effort, and no tool_choice" in {
+        offBody(Config.Anthropic.opus_5_5).map { body =>
+            assert(body.contains("\"model\":\"claude-opus-5-5\""), body)
+            assert(!body.contains("\"tool_choice\""), s"this wire refuses a forced choice in every state: $body")
+            assert(body.contains("\"thinking\":{\"type\":\"adaptive\"}"), body)
+            assert(body.contains("\"output_config\":{\"effort\":\"medium\"}"), body)
+            assert(!body.contains("\"budget_tokens\""), s"the budgeted shape is refused: $body")
+            assert(!body.contains("\"strict\":true"), s"reasoning-active: advisory result tool: $body")
+        }
+    }
+
+    "opus_5_5.disableReasoning sends the same body: it cannot switch off" in {
+        offBody(Config.Anthropic.opus_5_5).map { on =>
+            offBody(Config.Anthropic.opus_5_5.disableReasoning).map { off =>
+                assert(off == on, s"on: $on\noff: $off")
+            }
+        }
+    }
+
+    "opus_5_5 at the level xhigh sends that effort, and a word outside the values sends the default" in {
+        offBody(Config.Anthropic.opus_5_5.reasoningLevel("xhigh")).map { body =>
+            assert(body.contains("\"output_config\":{\"effort\":\"xhigh\"}"), body)
+        }.andThen {
+            val unknown = Config.Anthropic.opus_5_5.reasoningLevel("extreme")
+            assert(unknown.reasoningMismatch.exists(_.contains("'medium' is sent instead")), s"${unknown.reasoningMismatch}")
+            assert(Config.Anthropic.opus_5_5.reasoningLevel("max").reasoningMismatch == Absent)
+            offBody(unknown).map { body =>
+                assert(body.contains("\"output_config\":{\"effort\":\"medium\"}"), s"the default rides: $body")
+                assert(!body.contains("extreme"), body)
+            }
+        }
+    }
+
+    "haiku_5_5.disableReasoning sends thinking disabled, a forced tool_choice, and its effort" in {
+        offBody(Config.Anthropic.haiku_5_5.disableReasoning).map { body =>
+            assert(body.contains("\"thinking\":{\"type\":\"disabled\"}"), body)
+            assert(body.contains("\"tool_choice\":{\"type\":\"tool\",\"name\":\"result_tool\"}"), body)
+            assert(body.contains("\"strict\":true"), body)
+            assert(body.contains("\"output_config\":{\"effort\":\"medium\"}"), body)
+        }.andThen {
+            offBody(Config.Anthropic.haiku_5_5).map { body =>
+                assert(body.contains("\"thinking\":{\"type\":\"adaptive\"}"), body)
+                assert(!body.contains("\"tool_choice\""), s"forced only while not reasoning: $body")
+            }
+        }
+    }
+
+    "sonnet_4_6 is unchanged: no output_config, the budgeted thinking object" in {
+        offBody(Config.Anthropic.sonnet_4_6).map { body =>
+            assert(!body.contains("\"output_config\""), body)
+            assert(body.contains("\"budget_tokens\""), body)
+        }
+    }
+
+    "sonnet_5_5 and fable_5_2 send their default effort high and never force" in {
+        offBody(Config.Anthropic.sonnet_5_5.disableReasoning).map { body =>
+            assert(body.contains("\"model\":\"claude-sonnet-5-5\""), body)
+            assert(body.contains("\"output_config\":{\"effort\":\"high\"}"), body)
+            assert(!body.contains("\"tool_choice\""), body)
+        }.andThen {
+            offBody(Config.Anthropic.fable_5_2.disableReasoning).map { body =>
+                assert(body.contains("\"model\":\"claude-fable-5-2\""), body)
+                assert(body.contains("\"output_config\":{\"effort\":\"high\"}"), body)
+                assert(body.contains("\"thinking\":{\"type\":\"adaptive\"}"), body)
+                assert(!body.contains("\"tool_choice\""), body)
+            }
+        }
+    }
+
+    "Refused never forces, whatever reasoning does; the other two keep their meaning" in {
+        assert(!Config.ForcedToolChoice.Refused.forces(reasoningActive = true))
+        assert(!Config.ForcedToolChoice.Refused.forces(reasoningActive = false))
+        assert(!Config.ForcedToolChoice.RefusedWhileReasoning.forces(reasoningActive = true))
+        assert(Config.ForcedToolChoice.RefusedWhileReasoning.forces(reasoningActive = false))
+        assert(Config.ForcedToolChoice.Honored.forces(reasoningActive = true))
+    }
+
 end AnthropicCompletionTest

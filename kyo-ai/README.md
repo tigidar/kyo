@@ -627,6 +627,8 @@ The module ships eleven providers, Anthropic, OpenAI, DeepSeek, Gemini, Groq, xA
 
 `AI.Config.default` selects one: it first honors the override flag `kyo.ai.provider` (environment variable `KYO_AI_PROVIDER`), then probes provider markers and keys in order, preferring `CLAUDE_CODE`, then `CODEX`, then API keys such as `ANTHROPIC_API_KEY` and `OPENAI_API_KEY`. Override values are `claude-code`, `codex`, `anthropic`, `openai`, `deepseek`, `gemini`, `groq`, `xai`, `moonshot`, `baseten`, and `openrouter` (`grok` and `kimi` are also accepted for those two families).
 
+The Anthropic catalog lists `opus_4_8` (the `.default`), `sonnet_4_6`, `haiku_4_5`, `fable_5`, `sonnet_5`, and the current models `opus_5_5`, `sonnet_5_5`, `haiku_5_5` and `fable_5_2`. The adaptive entries read the depth of reasoning from `output_config.effort`: each declares its effort words (`AI.Config.Effort`: `low`, `medium`, `high`, `xhigh`, `max`) and a default, and `reasoningLevel("xhigh")` selects one; a word outside the declared set warns and the default is sent, since the wire refuses an effort it does not know. `opus_5_5`, `sonnet_5_5` and `fable_5_2` refuse a forced tool choice in every state (`AI.Config.ForcedToolChoice.Refused`), so their requests offer the result tool and never force it; these three also cannot switch reasoning off, so `disableReasoning` sends the same request as reasoning on.
+
 `AI.Config.init` builds a config for an API-key provider, reading the key and org from system properties then the environment. It takes the model's declared facts, so a model the catalog does not list is stated rather than guessed.
 
 ```scala

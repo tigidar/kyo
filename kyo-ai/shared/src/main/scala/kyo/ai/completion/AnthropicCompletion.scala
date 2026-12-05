@@ -340,6 +340,8 @@ private[completion] object AnthropicCompletion extends Completion:
         ) derives Schema
         case class ToolChoice(`type`: String, name: Maybe[String] = Absent) derives Schema
         case class Thinking(`type`: String, budget_tokens: Maybe[Int] = Absent) derives Schema
+        // The reply's depth on an adaptive entry that declares effort levels (`{"effort":"medium"}`).
+        case class OutputConfig(effort: Maybe[String] = Absent) derives Schema
         case class Request(
             model: String,
             messages: List[Message],
@@ -349,6 +351,7 @@ private[completion] object AnthropicCompletion extends Completion:
             tools: Maybe[List[ToolDefinition]] = Absent,
             tool_choice: Maybe[ToolChoice] = Absent,
             thinking: Maybe[Thinking] = Absent,
+            output_config: Maybe[OutputConfig] = Absent,
             stream: Maybe[Boolean] = Absent
         ) derives Schema
         case class Usage(
@@ -520,10 +523,10 @@ private[completion] object AnthropicCompletion extends Completion:
                 // declares its wire refuses the pair. "Active" is derived from the request, not the thinking
                 // field: reading activity directly closes the hole a Managed-style entry would open (thinking
                 // empty yet reasoning on) rather than forcing a request it reasons on, and an off field
-                // (`disabled`) is present yet inactive.
+                // (`disabled`) is present yet inactive. An entry whose wire refuses forcing in every state
+                // (`Refused`) never forces: the result tool is offered and the eval loop's repair covers a skip.
                 val toolChoice =
-                    if active && config.forcedToolChoice == Config.ForcedToolChoice.RefusedWhileReasoning then
-                        Maybe.empty[ToolChoice]
+                    if !config.forcedToolChoice.forces(active) then Maybe.empty[ToolChoice]
                     else
                         tools.headMaybe match
                             case Present(tool) if tools.size == 1 && tool.name == Completion.resultToolName =>
@@ -544,7 +547,20 @@ private[completion] object AnthropicCompletion extends Completion:
                 // Thinking tokens count toward max_tokens, so max_tokens MUST exceed the thinking budget (with
                 // output room) or the request is refused. Config.effectiveMaxOutputTokens sizes it from the
                 // entry's declared reasoning kind and output maximum.
-                Request(config.modelName, messages, system, config.effectiveMaxOutputTokens, temperature, toolDefs, toolChoice, thinking)
+                // Effort rides only where the entry is adaptive and declares its levels, on and off alike: it
+                // is the depth of the whole reply, not an activation.
+                val outputConfig = config.resolvedEffort.map(effort => OutputConfig(Present(effort)))
+                Request(
+                    config.modelName,
+                    messages,
+                    system,
+                    config.effectiveMaxOutputTokens,
+                    temperature,
+                    toolDefs,
+                    toolChoice,
+                    thinking,
+                    outputConfig
+                )
             end apply
 
             /** "Do not reason", as the entry states it on this wire. An entry that does not reason sends

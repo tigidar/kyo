@@ -90,7 +90,11 @@ final case class Config private (
     // A dedicated decision provider for Decider questions. Absent (the default): this config's own
     // completion provider answers them by structured output; Present: that provider's model answers them
     // with calibrated probabilities.
-    decider: Maybe[DeciderConfig] = Absent
+    decider: Maybe[DeciderConfig] = Absent,
+    // The effort levels this entry's wire reads from `output_config.effort`, and the one sent when the caller
+    // states none. A model fact like `modelReasoning`, read only where that encoding is `Adaptive`: there the
+    // depth of reasoning is set by effort alone, and a level word from `reasoningLevel` selects it.
+    modelEffort: Maybe[Config.Effort] = Absent
 ):
     def apiUrl(url: String): Config                   = copy(apiUrl = url)
     def apiKey(key: Secret): Config                   = copy(apiKey = Present(key))
@@ -130,7 +134,10 @@ final case class Config private (
       * endpoints, so a shared set would invent a fact. A value outside the entry's declared levels warns
       * and rides anyway, leaving the endpoint as the authority, since stale levels must never refuse a
       * value the wire would accept. Rides only where the entry declares
-      * [[Config.ReasoningEncoding.GradedLevel]]; elsewhere it warns and the request is built as if absent.
+      * [[Config.ReasoningEncoding.GradedLevel]], or [[Config.ReasoningEncoding.Adaptive]] together with
+      * [[Config.Effort]] levels; elsewhere it warns and the request is built as if absent. On an `Adaptive`
+      * entry the declared levels are the authority instead: a word outside them warns and the entry's
+      * effort default is sent, since the wire refuses an effort word it does not know.
       */
     def reasoningLevel(value: String): Config = copy(reasoningEnabled = true, reasoningAmount = Present(Config.Amount.Level(value)))
 
@@ -230,6 +237,17 @@ final case class Config private (
                                 s"reasoning level '$value' is not one $modelName declares (${values.mkString(", ")}); " +
                                     "it rides anyway, and the endpoint decides"
                             )
+                    // The effort levels are a closed set the wire refuses outside of, so an unknown word
+                    // falls back to the entry's default rather than riding.
+                    case (Config.Amount.Level(value), Config.ReasoningEncoding.Adaptive) if modelEffort.nonEmpty =>
+                        modelEffort.flatMap { effort =>
+                            if effort.values.contains(value) then Absent
+                            else
+                                Present(
+                                    s"effort level '$value' is not one $modelName declares (${effort.values.mkString(", ")}); " +
+                                        s"its default '${effort.default}' is sent instead"
+                                )
+                        }
                     case (other, encoding) =>
                         val what = other match
                             case Config.Amount.Budget(tokens) => s"a reasoning budget of $tokens tokens"
@@ -261,6 +279,23 @@ final case class Config private (
                         case Present(l: Config.Amount.Level) => Present(l)
                         case _                               => Present(Config.Amount.Level(default))
                 case _ => Absent
+
+    /** The effort word that rides, where the entry reads reasoning depth from an effort level.
+      *
+      * Present only for an [[Config.ReasoningEncoding.Adaptive]] entry that declares [[Config.Effort]]. A
+      * stated level among the declared values rides; anything else is the entry's default (the mismatch is
+      * reported by [[reasoningMismatch]]). Independent of `reasoningEnabled`: effort is the depth of the whole
+      * reply, not an activation, so it rides beside an explicit off as well.
+      */
+    private[kyo] def resolvedEffort: Maybe[String] =
+        modelReasoning match
+            case Config.ReasoningEncoding.Adaptive =>
+                modelEffort.map { effort =>
+                    reasoningAmount match
+                        case Present(Config.Amount.Level(value)) if effort.values.contains(value) => value
+                        case _                                                                    => effort.default
+                }
+            case _ => Absent
 
     /** The output-token ceiling a request carries, sized from the entry's declared reasoning kind.
       *
@@ -321,7 +356,10 @@ final case class Config private (
         reasoningOff: Maybe[Config.ReasoningOff] = Absent,
         forcedToolChoice: Maybe[Config.ForcedToolChoice] = Absent,
         systemInstructions: Maybe[Config.SystemMessages] = Absent,
-        invalidToolCalls: Maybe[Config.InvalidToolCalls] = Absent
+        invalidToolCalls: Maybe[Config.InvalidToolCalls] = Absent,
+        // The entry's effort levels, read only on an `Adaptive` entry. Reset with the other model facts, so a
+        // re-aimed config never carries one model's levels to another.
+        effort: Maybe[Config.Effort] = Absent
     ): Config =
         copy(
             provider = provider,
@@ -336,7 +374,8 @@ final case class Config private (
             reasoningOff = reasoningOff.getOrElse(provider.reasoningOff),
             forcedToolChoice = forcedToolChoice.getOrElse(provider.forcedToolChoice),
             systemInstructions = systemInstructions.getOrElse(provider.systemInstructions),
-            invalidToolCalls = invalidToolCalls.getOrElse(provider.invalidToolCalls)
+            invalidToolCalls = invalidToolCalls.getOrElse(provider.invalidToolCalls),
+            modelEffort = effort
         )
 
     /** Re-declares which request field this config's endpoint reads the output ceiling from.
@@ -464,7 +503,8 @@ object Config:
         reasoningOff: Maybe[ReasoningOff] = Absent,
         forcedToolChoice: Maybe[ForcedToolChoice] = Absent,
         systemInstructions: Maybe[SystemMessages] = Absent,
-        invalidToolCalls: Maybe[InvalidToolCalls] = Absent
+        invalidToolCalls: Maybe[InvalidToolCalls] = Absent,
+        effort: Maybe[Effort] = Absent
     ): Config =
         Config(
             provider.baseUrl,
@@ -481,7 +521,8 @@ object Config:
             reasoningOff.getOrElse(provider.reasoningOff),
             forcedToolChoice.getOrElse(provider.forcedToolChoice),
             systemInstructions.getOrElse(provider.systemInstructions),
-            invalidToolCalls.getOrElse(provider.invalidToolCalls)
+            invalidToolCalls.getOrElse(provider.invalidToolCalls),
+            modelEffort = effort
         )
 
     /** A model's maximum output tokens, and whether that number is known or stood in for.
@@ -559,6 +600,16 @@ object Config:
         case Unavailable
     end ReasoningEncoding
 
+    /** The effort levels an entry's wire accepts, and the one sent when the caller states none.
+      *
+      * A per-entry fact beside [[ReasoningEncoding]], read only where that encoding is `Adaptive`: there the
+      * activation field carries no amount, and the depth of reasoning is an effort word in a separate field.
+      * Unlike a [[ReasoningEncoding.GradedLevel]], the set is closed: the wire refuses a word outside it, so a
+      * caller's word outside `values` is reported and `default` is sent. `default` is the word this module
+      * sends, not a claim about the endpoint's own default.
+      */
+    final case class Effort(values: Chunk[String], default: String) derives CanEqual
+
     /** How a wire surfaces a tool call it judges invalid, declared per provider.
       *
       * The eval loop already repairs a malformed tool call by feeding the failure forward for the next
@@ -596,6 +647,16 @@ object Config:
 
         /** The wire rejects a forced choice while reasoning is active, so the request can only ask. */
         case RefusedWhileReasoning
+
+        /** The wire rejects a forced choice in every state, reasoning or not, so no request forces. */
+        case Refused
+
+        /** Whether a request in this reasoning state may force the tool call. */
+        private[kyo] def forces(reasoningActive: Boolean): Boolean =
+            this match
+                case ForcedToolChoice.Honored               => true
+                case ForcedToolChoice.RefusedWhileReasoning => !reasoningActive
+                case ForcedToolChoice.Refused               => false
     end ForcedToolChoice
 
     /** How many system instructions the wire delivers, declared per provider.
@@ -695,7 +756,7 @@ object Config:
       *      (`ThinkingDisabled`), a level word (`Level(word)`), or nothing (`CannotDisable(lowest)` on a graded
       *      wire, `CannotSwitchOff` where there is no level to fall back to)?
       *   4. A forced tool choice with reasoning active: honored (`Honored`) or refused
-      *      (`RefusedWhileReasoning`)?
+      *      (`RefusedWhileReasoning`)? And with reasoning off: refused there too (`Refused`)?
       *   5. Two system messages: do both bill input tokens (`AllDelivered`), or only one (`FirstOnly`)?
       *   6. A malformed tool call: returned in the reply (`Returned`) or refused as a 400 whose
       *      `error.code` is the discriminator (`Rejected(code)`)?
@@ -769,6 +830,9 @@ object Config:
             // messages arrive as user turns, the shared transform's job, not this impl's.
             systemInstructions = SystemMessages.FirstOnly
         ):
+        // The `output_config.effort` words of the adaptive entries (API reference 2026-11, not measured).
+        private val effortLevels: Chunk[String] = Chunk("low", "medium", "high", "xhigh", "max")
+
         // Declared facts, with provenance. maxOutputTokens comes from the provider's own limit
         // response (a request above it is refused and names the maximum). The thinking kind and
         // temperature acceptance are this provider's documented per-generation contract.
@@ -779,7 +843,8 @@ object Config:
             outputMaximum = OutputMaximum.Verified(128000),
             ReasoningEncoding.Adaptive,
             acceptsTemperature = false,
-            acceptsImages = true
+            acceptsImages = true,
+            effort = Present(Effort(effortLevels, default = "high"))
         )
         val sonnet_4_6: Config = catalog(
             this,
@@ -809,7 +874,8 @@ object Config:
             acceptsImages = true,
             // An omitted field runs adaptive thinking on this model, and the explicit off object is
             // refused: it cannot run without reasoning (API reference 2026-11, not measured).
-            reasoningOff = Present(ReasoningOff.CannotSwitchOff)
+            reasoningOff = Present(ReasoningOff.CannotSwitchOff),
+            effort = Present(Effort(effortLevels, default = "high"))
         )
         val sonnet_5: Config = catalog(
             this,
@@ -821,11 +887,64 @@ object Config:
             acceptsImages = true,
             // An omitted field runs adaptive thinking on this model; off is the explicit
             // `{"type":"disabled"}` (API reference 2026-11, not measured).
-            reasoningOff = Present(ReasoningOff.ThinkingDisabled)
+            reasoningOff = Present(ReasoningOff.ThinkingDisabled),
+            effort = Present(Effort(effortLevels, default = "high"))
+        )
+        // The current models. Reasoning depth is `output_config.effort` only (the budgeted thinking object
+        // is refused), and three of them refuse a forced tool choice in every state. Every fact below is
+        // from the API reference of 2026-11, not measured against the endpoint.
+        val opus_5_5: Config = catalog(
+            this,
+            "claude-opus-5-5",
+            contextWindow = 1000000,
+            outputMaximum = OutputMaximum.Verified(128000),
+            ReasoningEncoding.Adaptive,
+            acceptsTemperature = false,
+            acceptsImages = true,
+            reasoningOff = Present(ReasoningOff.CannotSwitchOff),      // not measured against the endpoint
+            forcedToolChoice = Present(ForcedToolChoice.Refused),      // not measured against the endpoint
+            effort = Present(Effort(effortLevels, default = "medium")) // not measured against the endpoint
+        )
+        val sonnet_5_5: Config = catalog(
+            this,
+            "claude-sonnet-5-5",
+            contextWindow = 1000000,
+            outputMaximum = OutputMaximum.Verified(128000),
+            ReasoningEncoding.Adaptive,
+            acceptsTemperature = false,
+            acceptsImages = true,
+            // The thinking-off form `{"type":"between_tools"}` this model has is not modelled here.
+            reasoningOff = Present(ReasoningOff.CannotSwitchOff),    // not measured against the endpoint
+            forcedToolChoice = Present(ForcedToolChoice.Refused),    // not measured against the endpoint
+            effort = Present(Effort(effortLevels, default = "high")) // not measured against the endpoint
+        )
+        val haiku_5_5: Config = catalog(
+            this,
+            "claude-haiku-5-5",
+            contextWindow = 1000000,
+            outputMaximum = OutputMaximum.Verified(128000),
+            ReasoningEncoding.Adaptive,
+            acceptsTemperature = false,
+            acceptsImages = true,
+            reasoningOff = Present(ReasoningOff.ThinkingDisabled),              // not measured against the endpoint
+            forcedToolChoice = Present(ForcedToolChoice.RefusedWhileReasoning), // not measured against the endpoint
+            effort = Present(Effort(effortLevels, default = "medium"))          // not measured against the endpoint
+        )
+        val fable_5_2: Config = catalog(
+            this,
+            "claude-fable-5-2",
+            contextWindow = 1000000,
+            outputMaximum = OutputMaximum.Verified(128000),
+            ReasoningEncoding.Adaptive,
+            acceptsTemperature = false,
+            acceptsImages = true,
+            reasoningOff = Present(ReasoningOff.CannotSwitchOff),    // not measured against the endpoint
+            forcedToolChoice = Present(ForcedToolChoice.Refused),    // not measured against the endpoint
+            effort = Present(Effort(effortLevels, default = "high")) // not measured against the endpoint
         )
         def default: Config                     = opus_4_8
         private[kyo] val entries: Chunk[Config] =
-            Chunk(opus_4_8, sonnet_4_6, haiku_4_5, fable_5, sonnet_5)
+            Chunk(opus_4_8, sonnet_4_6, haiku_4_5, fable_5, sonnet_5, opus_5_5, sonnet_5_5, haiku_5_5, fable_5_2)
     end Anthropic
 
     case object OpenAI extends Provider(

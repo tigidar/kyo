@@ -472,10 +472,8 @@ private[completion] object OpenAICompletion extends Completion:
                     // the pair. Activation alone would give up compulsion on the wires that honor it (most of
                     // them); the wire alone would force a request the refusing wires reject. Neither implies
                     // the other, so both are asked.
-                    tool_choice =
-                        if activated && config.forcedToolChoice == Config.ForcedToolChoice.RefusedWhileReasoning
-                        then "auto"
-                        else "required",
+                    // An entry that refuses forcing in every state (`Refused`) always asks.
+                    tool_choice = if config.forcedToolChoice.forces(activated) then "required" else "auto",
                     thinking = thinking,
                     reasoning_effort = reasoningEffort,
                     max_tokens = maxTokens
