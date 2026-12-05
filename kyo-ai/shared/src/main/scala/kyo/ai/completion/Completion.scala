@@ -125,6 +125,27 @@ object Completion:
             end if
     end fitSystemMessages
 
+    /** A request carrying a document for an entry that does not read documents, refused before it is sent.
+      *
+      * The entry's declaration is the authority (`Config.modelAcceptsDocuments`): a wire that has no document
+      * block would otherwise drop the document and the model would answer without it. Status 0: no endpoint
+      * was asked.
+      */
+    private[kyo] def documentsAccepted(config: Config, context: Context)(using Frame): Unit < Abort[AIRequestRejectedException] =
+        val carried = context.messages.count {
+            case UserMessage(_, _, Present(_)) => true
+            case _                             => false
+        }
+        if carried == 0 || config.modelAcceptsDocuments then Kyo.unit
+        else
+            Abort.fail(AIRequestRejectedException(
+                config.provider.name,
+                0,
+                s"${config.modelName} does not read documents ($carried user message(s) carry one); declare acceptsDocuments for the entry or send the text"
+            ))
+        end if
+    end documentsAccepted
+
     /** Caps a logged body at a fixed length, marking the true length. A vision request body is megabytes
       * of base64; the diagnostic value is the structure, not the bytes.
       */

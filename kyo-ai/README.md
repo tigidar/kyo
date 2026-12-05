@@ -631,6 +631,8 @@ The Anthropic catalog lists `opus_4_8` (the `.default`), `sonnet_4_6`, `haiku_4_
 
 The Anthropic entries ask for prompt caching: every request carries the top-level `"cache_control":{"type":"ephemeral"}`, so the API places the breakpoint at the end of the cacheable prefix, and the next round of a tool loop, whose body begins with the same `system`, `tools` and `messages`, reads that prefix from the cache instead of paying for it in full. The cache traffic surfaces in `AIStats.cachedInputTokens`. `disablePromptCaching` turns it off and `enablePromptCaching` back on; the switch defaults on for the Anthropic provider (`AI.Config.Provider.promptCaching`) and off for the others, whose wires do not read it.
 
+A user message can carry a document (`AI.Document`, a base64 PDF by default, with an optional title); the Anthropic wire sends it as a `document` block ahead of the message's text. An entry declares whether it reads documents (`modelAcceptsDocuments`, the provider's `acceptsDocuments` by default: on for the Anthropic entries, off elsewhere, and stated per model with `Config.model(…, acceptsDocuments = Present(…))`); a generation whose context carries a document for an entry that does not read one fails with `AIRequestRejectedException` before any request is sent. A tool whose run fails is recorded with `ToolMessage.isError`, which the Anthropic wire sends as `"is_error": true` on the `tool_result`, so the model reads the text as the failure it is; the other wires carry the text alone.
+
 `AI.Config.init` builds a config for an API-key provider, reading the key and org from system properties then the environment. It takes the model's declared facts, so a model the catalog does not list is stated rather than guessed.
 
 ```scala
@@ -679,11 +681,14 @@ val transcript =
         .assistantMessage("4")
 ```
 
-`AI.Context.merge` is prefix-aware: it appends only the non-common suffix of the argument, never duplicating shared history. The message subtypes are `SystemMessage`, `UserMessage`, `AssistantMessage`, and `ToolMessage`, each tagged with a `Role` carrying the exact provider wire-string. `AI.Image` carries a base64 payload for a vision-capable user message, built via `AI.Image.fromBase64` or `AI.Image.fromBytes`.
+`AI.Context.merge` is prefix-aware: it appends only the non-common suffix of the argument, never duplicating shared history. The message subtypes are `SystemMessage`, `UserMessage`, `AssistantMessage`, and `ToolMessage`, each tagged with a `Role` carrying the exact provider wire-string. `AI.Image` carries a base64 payload for a vision-capable user message, built via `AI.Image.fromBase64` or `AI.Image.fromBytes`; each also takes a media type, and without one the type is read off the payload's leading bytes (PNG, GIF and WebP; anything else is `image/jpeg`). `AI.Document` carries a document for an entry that reads documents.
 
 ```scala
 val withImage =
     AI.Context.empty.userMessage("What is in this picture?", Present(AI.Image.fromBase64("...")))
+
+val withDocument =
+    AI.Context.empty.userMessage("Summarize this report.", document = Present(AI.Document("JVBERi0xLjc=", title = Present("report.pdf"))))
 ```
 
 ## What this removes

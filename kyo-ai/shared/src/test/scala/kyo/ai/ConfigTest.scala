@@ -40,6 +40,7 @@ class ConfigTest extends kyo.test.Test[Any]:
         assert(cfg.temperature.isEmpty)
         assert(cfg.reasoningEnabled, "reasoning is ON by default")
         assert(cfg.promptCaching, "prompt caching is ON by default on the Anthropic default")
+        assert(cfg.modelAcceptsDocuments, "the Anthropic default reads documents")
         // An untouched config STATES no amount. That is what lets an inexpressible statement warn:
         // a default that stated 12000 would be indistinguishable from a caller who asked for 12000,
         // so every warning would fire on every untouched config and none would mean anything.
@@ -282,6 +283,35 @@ class ConfigTest extends kyo.test.Test[Any]:
         )
         assert(back.promptCaching, "re-aimed at Anthropic: on")
         assert(opus.modelName("claude-opus-4-8-snapshot").promptCaching, "modelName keeps the provider and the switch")
+    }
+
+    "documents are read by every Anthropic entry and by no other provider's; an entry can state otherwise" in {
+        Config.Provider.all.foreach { p =>
+            assert(p.acceptsDocuments == (p eq Config.Anthropic), s"${p.name}: the provider default")
+            p.entries.foreach { entry =>
+                assert(
+                    entry.modelAcceptsDocuments == p.acceptsDocuments,
+                    s"${p.name}/${entry.modelName}: the entry takes its provider's default"
+                )
+            }
+        }
+        val opus                                                    = Config.Anthropic.opus_4_8
+        def aim(provider: Config.Provider, accepts: Maybe[Boolean]) =
+            opus.model(
+                provider,
+                "m",
+                1000,
+                Config.OutputMaximum.Verified(100),
+                Config.ReasoningEncoding.Unavailable,
+                true,
+                false,
+                acceptsDocuments = accepts
+            )
+        assert(!aim(Config.OpenAI, Absent).modelAcceptsDocuments, "re-aimed at OpenAI: the provider's default, off")
+        assert(aim(Config.Anthropic, Absent).modelAcceptsDocuments, "re-aimed at Anthropic: on")
+        assert(!aim(Config.Anthropic, Present(false)).modelAcceptsDocuments, "an entry states it cannot")
+        assert(aim(Config.OpenAI, Present(true)).modelAcceptsDocuments, "or that it can")
+        assert(opus.modelName("claude-opus-4-8-snapshot").modelAcceptsDocuments, "modelName keeps the fact")
     }
 
     "default auto-selects the keyed provider via kyo.System and fills its key" in {

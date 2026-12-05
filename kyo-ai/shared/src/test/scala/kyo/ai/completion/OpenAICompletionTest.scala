@@ -760,6 +760,20 @@ class OpenAICompletionTest extends kyo.test.Test[Any]:
         }
     }
 
+    "an image's data URL carries its own media type (AGT-0206)" in {
+        TestCompletionServer.run { server =>
+            val config = keyedConfig(server.baseUrl)
+            val png    = Image.fromBytes(Span.from(Array(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a).map(_.toByte)))
+            server.enqueueBody(minimalOpenAIBody("ok")).andThen {
+                LLM.run(config)(OpenAICompletion(config, Context.empty.userMessage("look", Present(png)), Chunk.empty)).andThen {
+                    server.captured.map { caps =>
+                        assert(caps.head.body.contains(s"data:image/png;base64,${png.base64}"), caps.head.body)
+                    }
+                }
+            }
+        }
+    }
+
     "streaming: streamRequest without an API key fails typed with AIMissingApiKeyException and produces no request" in {
         Abort.run[AIStreamException](
             OpenAICompletion.streamRequest(

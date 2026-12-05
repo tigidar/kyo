@@ -339,13 +339,13 @@ private[completion] object OpenAICompletion extends Completion:
         private def toEntry(msg: Message)(using Frame): MessageEntry =
             def text(s: String): Structure.Value = Structure.Value.Str(s)
             msg match
-                case UserMessage(content, Present(image)) =>
+                case UserMessage(content, Present(image), _) =>
                     val parts = List(
                         ContentPart("text", text = Present(content)),
-                        ContentPart("image_url", image_url = Present(ImageUrl(s"data:image/jpeg;base64,${image.base64}")))
+                        ContentPart("image_url", image_url = Present(ImageUrl(s"data:${image.mediaType};base64,${image.base64}")))
                     )
                     MessageEntry("user", Structure.encode(parts))
-                case UserMessage(content, _) =>
+                case UserMessage(content, _, _) =>
                     MessageEntry("user", text(content))
                 case AssistantMessage(content, calls) =>
                     MessageEntry(
@@ -355,7 +355,7 @@ private[completion] object OpenAICompletion extends Completion:
                             ToolCall(c.id.id, "function", FunctionCall(c.function, c.arguments), c.providerExtra)
                         ).toList)
                     )
-                case ToolMessage(callId, content) =>
+                case ToolMessage(callId, content, _) =>
                     MessageEntry("tool", text(content), tool_call_id = Present(callId.id))
                 case SystemMessage(content) =>
                     MessageEntry("system", text(content))

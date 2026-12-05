@@ -1018,7 +1018,7 @@ class LLMStreamTest extends kyo.test.Test[Any]:
                                     calls.head.arguments.contains(text),
                                     s"the call carries the streamed value so a later turn can read it: ${calls.head.arguments}"
                                 )
-                                val resultIds = ctx.messages.collect { case ToolMessage(id, _) => id }
+                                val resultIds = ctx.messages.collect { case ToolMessage(id, _, _) => id }
                                 assert(resultIds == Chunk(calls.head.id), s"a matching synthetic result closes the call: ${ctx.messages}")
                             }
                         })

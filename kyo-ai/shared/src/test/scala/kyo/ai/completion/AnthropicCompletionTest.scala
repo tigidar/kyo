@@ -1275,4 +1275,148 @@ class AnthropicCompletionTest extends kyo.test.Test[Any]:
         }
     }
 
+    // --- AGT-0206: an image by its type, a document block, a failed tool stated as one ---
+
+    /** The body of the one request `AnthropicCompletion` sends for `ctx`. */
+    private def bodyFor(ctx: Context)(using Frame) =
+        TestCompletionServer.run { server =>
+            val config = keyedConfig(server.baseUrl)
+            server.enqueueBody(minimalAnthropicBody("ok")).andThen {
+                LLM.run(config)(AnthropicCompletion(config, ctx, Chunk.empty)).andThen(server.captured.map(_.head.body))
+            }
+        }
+
+    /** The `type` of each content block of the request's `index`-th message. */
+    private def blockTypes(body: String, index: Int): List[String] =
+        elementsOf(fieldOf(messagesOf(body)(index), "content")).map(b =>
+            fieldOf(b, "type") match
+                case Structure.Value.Str(t) => t
+                case other                  => sys.error(s"block type is not a string: $other")
+        )
+
+    private val pngBytes: Array[Byte] =
+        Array(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52).map(_.toByte)
+
+    "a PNG image is sent as image/png" in {
+        val png = Image.fromBytes(Span.from(pngBytes))
+        bodyFor(Context.empty.userMessage("look", Present(png))).map { body =>
+            assert(body.contains("\"media_type\":\"image/png\""), body)
+            assert(!body.contains("image/jpeg"), body)
+            // The same type read off the base64 alone.
+            assert(Image.fromBase64(png.base64) == png)
+        }
+    }
+
+    "an image with no known signature is sent as image/jpeg" in {
+        bodyFor(Context.empty.userMessage("look", Present(Image.fromBytes(Span.from(Array[Byte](1, 2, 3)))))).map { body =>
+            assert(body.contains("\"media_type\":\"image/jpeg\""), body)
+        }
+    }
+
+    "a user message with a document sends the document block first, then the text" in {
+        val pdf = Document(Base64.encode(Span.from("%PDF-1.7".getBytes)), title = Present("spec.pdf"))
+        bodyFor(Context.empty.userMessage("summarize it", document = Present(pdf))).map { body =>
+            assert(blockTypes(body, 0) == List("document", "text"), body)
+            val document = elementsOf(fieldOf(messagesOf(body).head, "content")).head
+            assert(
+                fieldOf(document, "source") == Structure.Value.Record(Chunk(
+                    "type"       -> Structure.Value.Str("base64"),
+                    "media_type" -> Structure.Value.Str("application/pdf"),
+                    "data"       -> Structure.Value.Str(pdf.base64)
+                )),
+                body
+            )
+            assert(fieldOf(document, "title") == Structure.Value.Str("spec.pdf"), body)
+        }
+    }
+
+    "a document and an image ride one message: document, text, image" in {
+        val pdf = Document(Base64.encode(Span.from("%PDF-1.7".getBytes)))
+        val png = Image.fromBytes(Span.from(pngBytes))
+        bodyFor(Context.empty.userMessage("compare", Present(png), Present(pdf))).map { body =>
+            assert(blockTypes(body, 0) == List("document", "text", "image"), body)
+            assert(!body.contains("\"title\""), s"no title stated, none sent: $body")
+        }
+    }
+
+    private def toolResultContext(isError: Boolean): Context =
+        Context.empty
+            .userMessage("call tool")
+            .assistantMessage("", Chunk(Call(CallId("c1"), "some_tool", "{}")))
+            .toolMessage(CallId("c1"), "Tool 'some_tool' failed: boom", isError)
+
+    "a failed tool result is sent with is_error true" in {
+        bodyFor(toolResultContext(isError = true)).map { body =>
+            val result = elementsOf(fieldOf(messagesOf(body)(2), "content")).head
+            assert(fieldOf(result, "type") == Structure.Value.Str("tool_result"), body)
+            assert(fieldOf(result, "is_error") == Structure.Value.Bool(true), body)
+            assert(body.contains("\"is_error\":true"), body)
+        }
+    }
+
+    "a tool result that is not a failure carries no is_error key" in {
+        bodyFor(toolResultContext(isError = false)).map { body =>
+            assert(!body.contains("is_error"), body)
+        }
+    }
+
+    "a document for an entry that does not read documents fails with AIRequestRejectedException before any request" in {
+        val pdf = Document(Base64.encode(Span.from("%PDF-1.7".getBytes)))
+        TestCompletionServer.run { server =>
+            val textOnly = keyedConfig(server.baseUrl)
+                .model(
+                    Config.Anthropic,
+                    "claude-opus-4-8",
+                    1000000,
+                    Config.OutputMaximum.Verified(128000),
+                    Config.ReasoningEncoding.Adaptive,
+                    acceptsTemperature = false,
+                    acceptsImages = true,
+                    acceptsDocuments = Present(false)
+                )
+                .apiUrl(server.baseUrl)
+            assert(Config.Anthropic.opus_4_8.modelAcceptsDocuments, "the Anthropic entries read documents")
+            assert(!textOnly.modelAcceptsDocuments)
+            // An answer is queued so a request that was sent would succeed and show itself.
+            server.enqueueBody(resultReply).andThen(server.enqueueBody(resultReply)).andThen {
+                Abort.run[AIGenException](LLM.run(textOnly)(AI.init.map(ai =>
+                    ai.userMessage("summarize it", pdf).andThen(ai.gen[MathAnswer])
+                ))).map { outcome =>
+                    // The streaming path refuses it too.
+                    Abort.run[AIException](LLM.run(textOnly)(AI.init.map(ai =>
+                        ai.userMessage("summarize it", pdf).andThen(ai.stream[String].map(_.run))
+                    ))).map { streamed =>
+                        server.captured.map { caps =>
+                            outcome match
+                                case Result.Failure(e: AIRequestRejectedException) =>
+                                    assert(e.provider == "Anthropic", e.provider)
+                                    assert(e.detail.contains("does not read documents"), e.detail)
+                                case other => fail(s"expected AIRequestRejectedException, got: $other")
+                            end match
+                            streamed match
+                                case Result.Failure(_: AIRequestRejectedException) => ()
+                                case other => fail(s"stream: expected AIRequestRejectedException, got: $other")
+                            assert(caps.isEmpty, s"no request is sent: ${caps.size}")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    "the same document on an entry that reads documents is sent" in {
+        val pdf = Document(Base64.encode(Span.from("%PDF-1.7".getBytes)))
+        TestCompletionServer.run { server =>
+            val config = keyedConfig(server.baseUrl)
+            server.enqueueBody(resultReply).andThen {
+                LLM.run(config)(AI.init.map(ai => ai.userMessage("summarize it", pdf).andThen(ai.gen[MathAnswer]))).andThen {
+                    server.captured.map { caps =>
+                        assert(caps.size == 1, s"${caps.size}")
+                        assert(caps.head.body.contains("\"type\":\"document\""), caps.head.body)
+                    }
+                }
+            }
+        }
+    }
+
 end AnthropicCompletionTest

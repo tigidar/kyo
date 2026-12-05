@@ -234,10 +234,11 @@ object LLM:
                             if stringMode then Json.jsonSchema[A] else Json.jsonSchema(using Schema.chunkSchema(using schema))
                         val resultSchema = Thought.internal.resultJson(Chunk.empty, resultValueSchema)
                         val completion   = config.provider.completion
-                        Log.debug(
+                        // The same pre-request check as the eval loop's: a document the entry cannot read.
+                        Completion.documentsAccepted(config, context).andThen(Log.debug(
                             s"kyo-ai stream backend=${config.provider.name} model=${config.modelName} " +
                                 s"mode=${if stringMode then "prefix" else "elements"} messages=${context.messages.size} tools=${toolInfos.size}"
-                        ).andThen(completion.streamFragments(config, context, resultSchema, toolInfos)).map { fragments =>
+                        )).andThen(completion.streamFragments(config, context, resultSchema, toolInfos)).map { fragments =>
                             Stream[A, LLM & Async & Scope & Abort[AIStreamException]] {
                                 val consumed =
                                     if stringMode then consumePrefixFragments(fragments, schema)
@@ -672,7 +673,11 @@ object LLM:
             // A reasoning statement the entry's wire cannot express is reported once per generation, then
             // dropped. It belongs here, not in the four backends: the mismatch is between what the caller
             // stated and what the entry declares, which every backend would otherwise detect identically.
-            _                <- config.reasoningMismatch.fold(Kyo.unit)(warning => Log.warn(s"kyo-ai $warning"))
+            _ <- config.reasoningMismatch.fold(Kyo.unit)(warning => Log.warn(s"kyo-ai $warning"))
+            // A document for an entry that does not read documents is refused here, before any request, for
+            // the same reason: what the context carries against what the entry declares, one check for every
+            // backend (a wire without a document block would otherwise drop it unseen).
+            _                <- Completion.documentsAccepted(config, context)
             replyAndRepaired <-
                 // The configured timeout is this call's deadline and covers its retries, so a slow transient
                 // that retries cannot carry the call past it. The transport install below keeps an attempt's
@@ -780,7 +785,7 @@ object LLM:
             )
             _ <- ai.updateContext(ctx => messages.foldLeft(ctx)(_.add(_)))
             calls            = messages.collect { case msg: AssistantMessage => msg.calls }.flatten
-            completedCallIds = messages.collect { case ToolMessage(callId, _) => callId }
+            completedCallIds = messages.collect { case ToolMessage(callId, _, _) => callId }
             // The payload is decoded ONCE by the tool loop against the result tool's typed schema, like any
             // other tool; the capturing run interprets the decoded envelope (thought hooks, open-shape
             // conformance) and stores the value. Rejections ride the tool loop's feedback, so eval never

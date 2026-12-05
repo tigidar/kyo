@@ -79,8 +79,8 @@ private[kyo] object TypeSafeDecider extends Decider.Backend:
                 case AssistantMessage(content, calls) =>
                     val turnCalls = calls.map(call => TurnCall(call.id.id, call.function, call.arguments))
                     Turn("assistant", content, calls = if turnCalls.isEmpty then Absent else Present(turnCalls))
-                case ToolMessage(callId, content) => Turn("tool", content, callId = Present(callId.id))
-                case other                        => Turn(other.role.name, other.content)
+                case ToolMessage(callId, content, _) => Turn("tool", content, callId = Present(callId.id))
+                case other                           => Turn(other.role.name, other.content)
             })
 
     private[kyo] def request(model: String, state: Structure.Value, questions: Chunk[Question]): Request =

@@ -62,8 +62,8 @@ class ToolTest extends kyo.test.Test[Any]:
         ).map { ctx =>
             val msgs             = ctx.messages.toList
             val hasProcessingMsg = msgs.exists {
-                case ToolMessage(cid, content) => cid == callId && content.contains("Processing tool call")
-                case _                         => false
+                case ToolMessage(cid, content, _) => cid == callId && content.contains("Processing tool call")
+                case _                            => false
             }
             val assistantHasCall = msgs.exists {
                 case AssistantMessage(_, calls) => calls.exists(_.id == callId)
@@ -98,7 +98,7 @@ class ToolTest extends kyo.test.Test[Any]:
             }
         ).map { ctx =>
             val found = ctx.messages.toList.exists {
-                case ToolMessage(cid, content) =>
+                case ToolMessage(cid, content, _) =>
                     // Names the miss AND the tools that remain callable, which is the part that lets a
                     // model recover rather than repeat the same unavailable call.
                     cid == callId && content.contains("is not available") && content.contains("Available tools:")
@@ -133,15 +133,36 @@ class ToolTest extends kyo.test.Test[Any]:
         ).map { ctx =>
             val msgs    = ctx.messages.toList
             val failMsg = msgs.collect {
-                case ToolMessage(cid, content) if cid == failCallId => content
+                case ToolMessage(cid, content, _) if cid == failCallId => content
             }
             val successMsg = msgs.collect {
-                case ToolMessage(cid, content) if cid == successCallId => content
+                case ToolMessage(cid, content, _) if cid == successCallId => content
             }
             assert(failMsg.nonEmpty, "failing call should have a tool message")
             assert(failMsg.head.contains("expected run failure") || failMsg.head.contains("failed"), "failure text should appear")
             assert(successMsg.nonEmpty, "succeeding call should have a tool message")
             assert(!successMsg.head.contains("Processing tool call"), "success should replace the processing placeholder")
+        }
+    }
+
+    "a tool whose run fails is recorded as an error; a tool that answers is not" in {
+        val failCallId    = CallId("fail-1")
+        val successCallId = CallId("ok-1")
+        val failingTool   = Tool.init[Int]("failing") { (_: Int) =>
+            (throw new RuntimeException("expected run failure")): Unit
+        }
+        val succeedingTool = Tool.init[Int]("succeeding")(n => n + 10)
+        val infos          = Chunk(failingTool.infos.head, succeedingTool.infos.head).map(_.asInstanceOf[Tool.internal.Info[?, ?, LLM]])
+        LLM.run(
+            AI.init.map { ai =>
+                Tool.internal.handle(ai, infos, Chunk(Call(failCallId, "failing", "1"), Call(successCallId, "succeeding", "2")))
+                    .andThen(ai.context.map(identity))
+            }
+        ).map { ctx =>
+            val flags = ctx.messages.toList.collect { case ToolMessage(cid, content, isError) => (cid, (content, isError)) }.toMap
+            assert(flags(failCallId)._2, s"the failure is flagged: ${flags(failCallId)}")
+            assert(flags(failCallId)._1.contains("Tool 'failing' failed:"), flags(failCallId)._1)
+            assert(!flags(successCallId)._2, s"an answer is not: ${flags(successCallId)}")
         }
     }
 

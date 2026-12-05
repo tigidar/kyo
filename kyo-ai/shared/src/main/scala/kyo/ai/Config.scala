@@ -98,7 +98,11 @@ final case class Config private (
     // Whether the request asks the provider to cache its prefix. A caller's switch with a provider default
     // (on where the wire reads it, see `Config.Provider.promptCaching`); only a wire that has a cache field
     // reads it, so it is inert elsewhere.
-    promptCaching: Boolean = false
+    promptCaching: Boolean = false,
+    // Whether this model reads document content blocks (a PDF). Declared like modelAcceptsImages, with the
+    // provider's default (see `Config.Provider.acceptsDocuments`): a request carrying a document for an
+    // entry that does not declare it fails before it is sent, rather than dropping the document.
+    modelAcceptsDocuments: Boolean = false
 ):
     def apiUrl(url: String): Config                   = copy(apiUrl = url)
     def apiKey(key: Secret): Config                   = copy(apiKey = Present(key))
@@ -374,7 +378,9 @@ final case class Config private (
         invalidToolCalls: Maybe[Config.InvalidToolCalls] = Absent,
         // The entry's effort levels, read only on an `Adaptive` entry. Reset with the other model facts, so a
         // re-aimed config never carries one model's levels to another.
-        effort: Maybe[Config.Effort] = Absent
+        effort: Maybe[Config.Effort] = Absent,
+        // Whether the model reads documents; the provider's default where unstated.
+        acceptsDocuments: Maybe[Boolean] = Absent
     ): Config =
         copy(
             provider = provider,
@@ -391,7 +397,8 @@ final case class Config private (
             systemInstructions = systemInstructions.getOrElse(provider.systemInstructions),
             invalidToolCalls = invalidToolCalls.getOrElse(provider.invalidToolCalls),
             modelEffort = effort,
-            promptCaching = provider.promptCaching
+            promptCaching = provider.promptCaching,
+            modelAcceptsDocuments = acceptsDocuments.getOrElse(provider.acceptsDocuments)
         )
 
     /** Re-declares which request field this config's endpoint reads the output ceiling from.
@@ -520,7 +527,8 @@ object Config:
         forcedToolChoice: Maybe[ForcedToolChoice] = Absent,
         systemInstructions: Maybe[SystemMessages] = Absent,
         invalidToolCalls: Maybe[InvalidToolCalls] = Absent,
-        effort: Maybe[Effort] = Absent
+        effort: Maybe[Effort] = Absent,
+        acceptsDocuments: Maybe[Boolean] = Absent
     ): Config =
         Config(
             provider.baseUrl,
@@ -539,7 +547,8 @@ object Config:
             systemInstructions.getOrElse(provider.systemInstructions),
             invalidToolCalls.getOrElse(provider.invalidToolCalls),
             modelEffort = effort,
-            promptCaching = provider.promptCaching
+            promptCaching = provider.promptCaching,
+            modelAcceptsDocuments = acceptsDocuments.getOrElse(provider.acceptsDocuments)
         )
 
     /** A model's maximum output tokens, and whether that number is known or stood in for.
@@ -782,7 +791,9 @@ object Config:
       *      validate a parameter / restate the context window / accept anything (`Unverified`)?
       *
       * `promptCaching` is the default of [[Config.promptCaching]] for the provider's entries: `true` only
-      * where the provider's wire sends a cache request.
+      * where the provider's wire sends a cache request. `acceptsDocuments` is the default of
+      * [[Config.modelAcceptsDocuments]] for the provider's entries: `true` only where the provider's wire has
+      * a document block.
       */
     abstract class Provider(
         val name: String,
@@ -795,7 +806,8 @@ object Config:
         val invalidToolCalls: InvalidToolCalls = InvalidToolCalls.Returned,
         val forcedToolChoice: ForcedToolChoice = ForcedToolChoice.Honored,
         val usesApiKey: Boolean = true,
-        val promptCaching: Boolean = false
+        val promptCaching: Boolean = false,
+        val acceptsDocuments: Boolean = false
     ):
         val orgKey: String = keyName + "_ORG"
         def default: Config
@@ -852,7 +864,9 @@ object Config:
             systemInstructions = SystemMessages.FirstOnly,
             // The top-level `cache_control`: the API places the breakpoint at the end of the cacheable
             // prefix, so each round of a tool loop reads the previous round's prefix from the cache.
-            promptCaching = true
+            promptCaching = true,
+            // The `document` content block (a base64 PDF), read by every model this wire serves.
+            acceptsDocuments = true
         ):
         // The `output_config.effort` words of the adaptive entries (API reference 2026-11, not measured).
         private val effortLevels: Chunk[String] = Chunk("low", "medium", "high", "xhigh", "max")

@@ -73,7 +73,7 @@ class ToolMcpTest extends kyo.test.Test[Any]:
                     .andThen(ai.context)
             }
         ).map { ctx =>
-            ctx.messages.collect { case ToolMessage(id, content) if id == callId => content }.last
+            ctx.messages.collect { case ToolMessage(id, content, _) if id == callId => content }.last
         }
     end dispatch
 

@@ -214,9 +214,9 @@ private[completion] object CodexWire:
         val messages = conversationMessages(context)
         val body     = conversationBody(context)
         val request  = body.lastMaybe match
-            case Present(UserMessage(content, image)) =>
+            case Present(UserMessage(content, image, _)) =>
                 Chunk(TurnInput("text", text = Present(content))).concat(
-                    image.map(img => Chunk(TurnInput("image", url = Present(s"data:image/jpeg;base64,${img.base64}")))).getOrElse(
+                    image.map(img => Chunk(TurnInput("image", url = Present(s"data:${img.mediaType};base64,${img.base64}")))).getOrElse(
                         Chunk.empty
                     )
                 )
@@ -261,10 +261,12 @@ private[completion] object CodexWire:
                     role = Present("user"),
                     content = Present(List(ContentItem("input_text", text = Present(reminderText(content)))))
                 )))
-            case UserMessage(content, image) =>
+            case UserMessage(content, image, _) =>
                 val blocks =
                     List(ContentItem("input_text", text = Present(content))) ++
-                        image.toList.map(img => ContentItem("input_image", image_url = Present(s"data:image/jpeg;base64,${img.base64}")))
+                        image.toList.map(img =>
+                            ContentItem("input_image", image_url = Present(s"data:${img.mediaType};base64,${img.base64}"))
+                        )
                 Chunk(Structure.encode(ResponseHistoryItem("message", role = Present("user"), content = Present(blocks))))
             case AssistantMessage(content, calls) =>
                 Kyo.foreach(calls) { call =>
@@ -291,7 +293,7 @@ private[completion] object CodexWire:
                         else Chunk.empty
                     textItem.concat(callItems)
                 }
-            case ToolMessage(callId, content) =>
+            case ToolMessage(callId, content, _) =>
                 Chunk(Structure.encode(ResponseHistoryItem(
                     "function_call_output",
                     call_id = Present(callId.id),

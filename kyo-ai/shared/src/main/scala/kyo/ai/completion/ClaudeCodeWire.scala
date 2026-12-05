@@ -214,7 +214,7 @@ private[completion] object ClaudeCodeWire:
         InputContent("text", text = Present(s"<system-reminder>\n$content\n</system-reminder>"))
 
     private def imageBlock(image: Image): InputContent =
-        InputContent("image", source = Present(InputSource("base64", "image/jpeg", image.base64)))
+        InputContent("image", source = Present(InputSource("base64", image.mediaType, image.base64)))
 
     /** The replayed-transcript block for the prior turns, plus their images as native blocks.
       *
@@ -230,9 +230,9 @@ private[completion] object ClaudeCodeWire:
             val (lines, images) = history.foldLeft((Chunk.empty[String], Chunk.empty[Image])) {
                 case ((lines, images), message) =>
                     message match
-                        case UserMessage(content, Present(image)) =>
+                        case UserMessage(content, Present(image), _) =>
                             (lines.append(s"[user] (image attached below): $content"), images.append(image))
-                        case UserMessage(content, _) =>
+                        case UserMessage(content, _, _) =>
                             (lines.append(s"[user]: $content"), images)
                         case AssistantMessage(content, calls) =>
                             val withText  = if content.nonEmpty then lines.append(s"[assistant]: $content") else lines
@@ -240,7 +240,7 @@ private[completion] object ClaudeCodeWire:
                                 acc.append(s"[assistant, tool call ${call.function}]: ${call.arguments}")
                             }
                             (withCalls, images)
-                        case ToolMessage(_, content) =>
+                        case ToolMessage(_, content, _) =>
                             (lines.append(s"[tool result]: $content"), images)
                         case SystemMessage(content) =>
                             (lines.append(s"[system instruction]: $content"), images)

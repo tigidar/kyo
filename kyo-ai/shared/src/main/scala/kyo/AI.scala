@@ -3,6 +3,7 @@ package kyo
 import kyo.ai.Config
 import kyo.ai.Context
 import kyo.ai.Context.*
+import kyo.ai.Document
 import kyo.ai.Image
 
 /** First-class identity for one conversation slot. A reference object, so the threaded `State` holds its
@@ -29,11 +30,12 @@ object AI:
     given Ordering[AI] = Ordering.by(_.id)
 
     /** Surfaced under `AI` so `import kyo.*` reaches the settings and content types without a `kyo.ai` import:
-      * `AI.Config`, `AI.DeciderConfig`, `AI.Context`, `AI.Image`.
+      * `AI.Config`, `AI.DeciderConfig`, `AI.Context`, `AI.Image`, `AI.Document`.
       */
     export kyo.ai.Config
     export kyo.ai.Context
     export kyo.ai.DeciderConfig
+    export kyo.ai.Document
     export kyo.ai.Image
     export kyo.ai.Secret
 
@@ -322,6 +324,12 @@ object AI:
 
         def userMessage(content: String, image: Image)(using Frame): Unit < LLM =
             LLM.append(ai, UserMessage(content, Present(image)))
+
+        /** A user message about a document (a PDF). Only an entry that declares documents
+          * (`Config.modelAcceptsDocuments`) is sent it; on any other the next generation fails before its request.
+          */
+        def userMessage(content: String, document: Document)(using Frame): Unit < LLM =
+            LLM.append(ai, UserMessage(content, Absent, Present(document)))
 
         def assistantMessage(content: String)(using Frame): Unit < LLM =
             LLM.append(ai, AssistantMessage(content))

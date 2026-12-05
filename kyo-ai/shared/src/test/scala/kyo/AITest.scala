@@ -270,7 +270,7 @@ class AITest extends kyo.test.Test[Any]:
                 carried == List("scope-reminder", "instance-reminder"),
                 s"the block must carry the caller's reminders and nothing else, got $carried: $block"
             )
-            assert(messages.exists { case UserMessage(c, _) => c.contains("hello"); case _ => false }, "the raw exchange stays")
+            assert(messages.exists { case UserMessage(c, _, _) => c.contains("hello"); case _ => false }, "the raw exchange stays")
         }
     }
 

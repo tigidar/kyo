@@ -370,17 +370,22 @@ object Tool:
                                                 Json.encode(out)(using tool.outputSchema.asInstanceOf[Schema[Any]], summon)
                                             )
                                         ).map {
-                                            case Result.Success(out) => out
-                                            case error               =>
-                                                p"""
-                                                Tool '${tool.name}' failed:
-                                                ${error}
-                                                Call ID: ${call.id.id}
-                                            """
-                                        }.map { out =>
+                                            case Result.Success(out) => (out, false)
+                                            // The failure is recorded as one: the wire that has the field tells
+                                            // the model this text is an error, not the tool's output.
+                                            case error =>
+                                                (
+                                                    p"""
+                                                    Tool '${tool.name}' failed:
+                                                    ${error}
+                                                    Call ID: ${call.id.id}
+                                                """,
+                                                    true
+                                                )
+                                        }.map { (out, isError) =>
                                             ai.updateContext { ctx =>
                                                 ctx.copy(messages = ctx.messages.map {
-                                                    case `processingMessage` => ToolMessage(call.id, out)
+                                                    case `processingMessage` => ToolMessage(call.id, out, isError)
                                                     case other               => other
                                                 })
                                             }

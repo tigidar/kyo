@@ -13,8 +13,10 @@ import kyo.ai.Context.{Message as ContextMessage, *}
   *
   * Serializes the conversation to the Anthropic request shape via typed `Content` DTOs that `Json.encode`
   * emits directly: the first context message is lifted into the top-level `system` field, the rest map to
-  * user/assistant `Message`s, a tool result becomes a USER-role message with a `tool_result` block, and a
-  * user image serializes as a multi-part text-then-image content list. A reply's `tool_use.input` is an
+  * user/assistant `Message`s, a tool result becomes a USER-role message with a `tool_result` block (marked
+  * `is_error` when the tool failed), and a user message serializes as a document-then-text-then-image content
+  * list, each image with its own media type. (A document for an entry that does not declare documents never
+  * reaches a wire: the eval loop refuses it, see `Completion.documentsAccepted`.) A reply's `tool_use.input` is an
   * arbitrary object, carried as a `Structure.Value` and re-encoded to the raw argument JSON the `Call`
   * contract expects. Transport failures surface as `Abort[HttpException]`. The transport deadline for one
   * attempt is installed here; the eval loop adds the call's own deadline, which covers its retries.
@@ -313,6 +315,10 @@ private[completion] object AnthropicCompletion extends Completion:
             tool_use_id: Maybe[String] = Absent,
             content: Maybe[String] = Absent,
             source: Maybe[Source] = Absent,
+            // A `document` block's name for the model.
+            title: Maybe[String] = Absent,
+            // A `tool_result` that reports a failure; sent only when set, so a plain result is unchanged.
+            is_error: Maybe[Boolean] = Absent,
             // Extended-thinking reply blocks ({"type":"thinking","thinking":...,"signature":...}); decoded so
             // the reply parses, then ignored by `read` (the reasoning is not surfaced as a transcript message).
             thinking: Maybe[String] = Absent,
@@ -430,16 +436,17 @@ private[completion] object AnthropicCompletion extends Completion:
                         case _                         => (Absent, fitted)
                 val mapped =
                     body.map {
-                        case UserMessage(content, Present(image)) =>
+                        // The document comes first, then the text, then the image: the model reads the
+                        // question after the document it is about.
+                        case UserMessage(content, image, document) =>
                             Message.typed(
                                 Role.User.name,
-                                List(
-                                    Content("text", text = Present(content)),
-                                    Content("image", source = Present(Source("base64", "image/jpeg", image.base64)))
+                                document.toList.map(d =>
+                                    Content("document", source = Present(Source("base64", d.mediaType, d.base64)), title = d.title)
+                                ) ++ List(Content("text", text = Present(content))) ++ image.toList.map(i =>
+                                    Content("image", source = Present(Source("base64", i.mediaType, i.base64)))
                                 )
                             )
-                        case UserMessage(content, _) =>
-                            Message.typed(Role.User.name, List(Content("text", text = Present(content))))
                         case AssistantMessage(content, calls) =>
                             val rebuilt =
                                 List(Content("text", text = Present(content))).filter(_.text.exists(_.nonEmpty))
@@ -452,10 +459,15 @@ private[completion] object AnthropicCompletion extends Completion:
                                         )
                                     ).toList
                             Message(Role.Assistant.name, Replay.blocks(content, calls, rebuilt.map(block)))
-                        case ToolMessage(callId, content) =>
+                        case ToolMessage(callId, content, isError) =>
                             Message.typed(
                                 Role.User.name,
-                                List(Content("tool_result", tool_use_id = Present(callId.id), content = Present(content)))
+                                List(Content(
+                                    "tool_result",
+                                    tool_use_id = Present(callId.id),
+                                    content = Present(content),
+                                    is_error = Maybe.when(isError)(true)
+                                ))
                             )
                         case SystemMessage(content) =>
                             // Residual only: the transform converts every non-leading system message, so this
