@@ -102,7 +102,12 @@ final case class Config private (
     // Whether this model reads document content blocks (a PDF). Declared like modelAcceptsImages, with the
     // provider's default (see `Config.Provider.acceptsDocuments`): a request carrying a document for an
     // entry that does not declare it fails before it is sent, rather than dropping the document.
-    modelAcceptsDocuments: Boolean = false
+    modelAcceptsDocuments: Boolean = false,
+    // Whether this model's wire takes the final result as a JSON-schema response format instead of a result
+    // tool: on a request that offers the result tool alone, the Anthropic wire sends
+    // `output_config.format` and reads the reply's text as the result call. A model fact, declared per entry
+    // (`false` unless the entry says so); only the Anthropic wire reads it.
+    structuredOutput: Boolean = false
 ):
     def apiUrl(url: String): Config                   = copy(apiUrl = url)
     def apiKey(key: Secret): Config                   = copy(apiKey = Present(key))
@@ -176,6 +181,11 @@ final case class Config private (
 
     /** Sends no cache request: every round pays its whole input at the plain price. */
     def disablePromptCaching: Config = copy(promptCaching = false)
+
+    /** Restates whether this entry takes the final result as a response format (see [[Config.structuredOutput]]):
+      * a model fact, so only an entry declaration or a test changes it.
+      */
+    private[kyo] def withStructuredOutput(on: Boolean): Config = copy(structuredOutput = on)
 
     /** Re-declares whether this config's endpoint refuses a forced tool choice while reasoning is active,
       * needed alongside `reasoningOff` when a re-aimed config's endpoint differs on the pairing.
@@ -380,7 +390,9 @@ final case class Config private (
         // re-aimed config never carries one model's levels to another.
         effort: Maybe[Config.Effort] = Absent,
         // Whether the model reads documents; the provider's default where unstated.
-        acceptsDocuments: Maybe[Boolean] = Absent
+        acceptsDocuments: Maybe[Boolean] = Absent,
+        // Whether the final result rides a JSON-schema response format; reset with the other model facts.
+        structuredOutput: Boolean = false
     ): Config =
         copy(
             provider = provider,
@@ -398,7 +410,8 @@ final case class Config private (
             invalidToolCalls = invalidToolCalls.getOrElse(provider.invalidToolCalls),
             modelEffort = effort,
             promptCaching = provider.promptCaching,
-            modelAcceptsDocuments = acceptsDocuments.getOrElse(provider.acceptsDocuments)
+            modelAcceptsDocuments = acceptsDocuments.getOrElse(provider.acceptsDocuments),
+            structuredOutput = structuredOutput
         )
 
     /** Re-declares which request field this config's endpoint reads the output ceiling from.
@@ -528,7 +541,8 @@ object Config:
         systemInstructions: Maybe[SystemMessages] = Absent,
         invalidToolCalls: Maybe[InvalidToolCalls] = Absent,
         effort: Maybe[Effort] = Absent,
-        acceptsDocuments: Maybe[Boolean] = Absent
+        acceptsDocuments: Maybe[Boolean] = Absent,
+        structuredOutput: Boolean = false
     ): Config =
         Config(
             provider.baseUrl,
@@ -548,7 +562,8 @@ object Config:
             invalidToolCalls.getOrElse(provider.invalidToolCalls),
             modelEffort = effort,
             promptCaching = provider.promptCaching,
-            modelAcceptsDocuments = acceptsDocuments.getOrElse(provider.acceptsDocuments)
+            modelAcceptsDocuments = acceptsDocuments.getOrElse(provider.acceptsDocuments),
+            structuredOutput = structuredOutput
         )
 
     /** A model's maximum output tokens, and whether that number is known or stood in for.
@@ -939,9 +954,10 @@ object Config:
             ReasoningEncoding.Adaptive,
             acceptsTemperature = false,
             acceptsImages = true,
-            reasoningOff = Present(ReasoningOff.CannotSwitchOff),      // not measured against the endpoint
-            forcedToolChoice = Present(ForcedToolChoice.Refused),      // not measured against the endpoint
-            effort = Present(Effort(effortLevels, default = "medium")) // not measured against the endpoint
+            reasoningOff = Present(ReasoningOff.CannotSwitchOff),       // not measured against the endpoint
+            forcedToolChoice = Present(ForcedToolChoice.Refused),       // not measured against the endpoint
+            effort = Present(Effort(effortLevels, default = "medium")), // not measured against the endpoint
+            structuredOutput = true // the final result as output_config.format (AGT-0207), not measured against the endpoint
         )
         val sonnet_5_5: Config = catalog(
             this,
@@ -952,9 +968,10 @@ object Config:
             acceptsTemperature = false,
             acceptsImages = true,
             // The thinking-off form `{"type":"between_tools"}` this model has is not modelled here.
-            reasoningOff = Present(ReasoningOff.CannotSwitchOff),    // not measured against the endpoint
-            forcedToolChoice = Present(ForcedToolChoice.Refused),    // not measured against the endpoint
-            effort = Present(Effort(effortLevels, default = "high")) // not measured against the endpoint
+            reasoningOff = Present(ReasoningOff.CannotSwitchOff),     // not measured against the endpoint
+            forcedToolChoice = Present(ForcedToolChoice.Refused),     // not measured against the endpoint
+            effort = Present(Effort(effortLevels, default = "high")), // not measured against the endpoint
+            structuredOutput = true // the final result as output_config.format (AGT-0207), not measured against the endpoint
         )
         val haiku_5_5: Config = catalog(
             this,
@@ -966,7 +983,8 @@ object Config:
             acceptsImages = true,
             reasoningOff = Present(ReasoningOff.ThinkingDisabled),              // not measured against the endpoint
             forcedToolChoice = Present(ForcedToolChoice.RefusedWhileReasoning), // not measured against the endpoint
-            effort = Present(Effort(effortLevels, default = "medium"))          // not measured against the endpoint
+            effort = Present(Effort(effortLevels, default = "medium")),         // not measured against the endpoint
+            structuredOutput = true // the final result as output_config.format (AGT-0207), not measured against the endpoint
         )
         val fable_5_2: Config = catalog(
             this,
@@ -976,9 +994,10 @@ object Config:
             ReasoningEncoding.Adaptive,
             acceptsTemperature = false,
             acceptsImages = true,
-            reasoningOff = Present(ReasoningOff.CannotSwitchOff),    // not measured against the endpoint
-            forcedToolChoice = Present(ForcedToolChoice.Refused),    // not measured against the endpoint
-            effort = Present(Effort(effortLevels, default = "high")) // not measured against the endpoint
+            reasoningOff = Present(ReasoningOff.CannotSwitchOff),     // not measured against the endpoint
+            forcedToolChoice = Present(ForcedToolChoice.Refused),     // not measured against the endpoint
+            effort = Present(Effort(effortLevels, default = "high")), // not measured against the endpoint
+            structuredOutput = true // the final result as output_config.format (AGT-0207), not measured against the endpoint
         )
         def default: Config                     = opus_4_8
         private[kyo] val entries: Chunk[Config] =

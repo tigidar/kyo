@@ -18,8 +18,11 @@ import kyo.ai.Context.{Message as ContextMessage, *}
   * list, each image with its own media type. (A document for an entry that does not declare documents never
   * reaches a wire: the eval loop refuses it, see `Completion.documentsAccepted`.) A reply's `tool_use.input` is an
   * arbitrary object, carried as a `Structure.Value` and re-encoded to the raw argument JSON the `Call`
-  * contract expects. Transport failures surface as `Abort[HttpException]`. The transport deadline for one
-  * attempt is installed here; the eval loop adds the call's own deadline, which covers its retries.
+  * contract expects. On an entry that declares `structuredOutput`, a request that offers the result tool alone
+  * asks for the result as a JSON-schema response format (`output_config.format`) instead, and the reply's text
+  * becomes the result call the eval loop expects (see `structuredFormat`). Transport failures surface as
+  * `Abort[HttpException]`. The transport deadline for one attempt is installed here; the eval loop adds the
+  * call's own deadline, which covers its retries.
   */
 private[completion] object AnthropicCompletion extends Completion:
 
@@ -35,8 +38,28 @@ private[completion] object AnthropicCompletion extends Completion:
         // OFFERED rather than forced (a forced tool_choice is incompatible with thinking), so the model reasons
         // and serializes the result in one turn. The interleaved-thinking beta `fetch` installs lets that turn
         // spend its full thinking budget instead of self-limiting to a shallow first guess.
-        fetch(config, Request(context, config, tools, resultSchema)).map(read(config, _, _))
+        val req = Request(context, config, tools, resultSchema)
+        fetch(config, req).map(read(config, req.output_config.exists(_.format.nonEmpty), _, _))
     end apply
+
+    /** The strict result schema a request asks for as its response format, or `Absent` for the tool path.
+      *
+      * Present only on an entry that declares `structuredOutput`, on a request whose one tool is the result
+      * tool (the forced-result turn, a stream, a generation without user tools), and when the schema has a
+      * strict form: a schema `StrictSchema.result` cannot transform keeps the advisory tool path of the
+      * entry. Both the plain and the streaming request read this, so they cannot disagree.
+      */
+    private def structuredFormat(
+        config: Config,
+        tools: Chunk[Tool.internal.Info[?, ?, LLM]],
+        resultSchema: Maybe[JsonSchema]
+    )(using Frame): Maybe[Structure.Value] =
+        if !config.structuredOutput then Absent
+        else
+            tools.toList match
+                case List(only) if only.name == Completion.resultToolName =>
+                    StrictSchema.result(resultSchema.getOrElse(only.wireInputSchema), allowMaps = false).toMaybe
+                case _ => Absent
 
     // The reply's own termination vocabulary, decoded here and nowhere else.
     private def stopReason(raw: Maybe[String]): Completion.StopReason =
@@ -47,8 +70,11 @@ private[completion] object AnthropicCompletion extends Completion:
             // successful reply and bury the one case it exists to surface.
             case Present("end_turn") | Present("tool_use") | Present("stop_sequence") =>
                 Completion.StopReason.Completed
-            case Present(other) => Completion.StopReason.Other(other)
-            case Absent         => Completion.StopReason.Completed
+            // A server-side loop paused: it cannot occur without server tools, which this wire never offers.
+            // Named so the unrecognized-value signal stays clean; `usable` logs it once at debug.
+            case Present("pause_turn") => Completion.StopReason.Completed
+            case Present(other)        => Completion.StopReason.Other(other)
+            case Absent                => Completion.StopReason.Completed
 
     /** Whether a request on this config reasons: what the caller asked, or a model that cannot stop.
       *
@@ -65,19 +91,21 @@ private[completion] object AnthropicCompletion extends Completion:
     private def refusal(config: Config, details: Maybe[StopDetails])(using Frame): AIRefusalException =
         AIRefusalException(config.provider.name, details.flatMap(_.category), details.flatMap(_.explanation))
 
-    private def read(config: Config, response: Response, raw: RawReply)(using
+    private def read(config: Config, structured: Boolean, response: Response, raw: RawReply)(using
         Frame
     ): Completion.Reply < (LLM & Sync & Abort[AIGenException]) =
         response.stop_reason match
             // A declined request carries nothing to act on; the loop must not repair or retry it.
             case Present("refusal") => Abort.fail(refusal(config, response.stop_details))
-            case _                  => usable(config, response, raw)
+            case _                  => usable(config, structured, response, raw)
 
-    private def usable(config: Config, response: Response, raw: RawReply)(using
+    private def usable(config: Config, structured: Boolean, response: Response, raw: RawReply)(using
         Frame
     ): Completion.Reply < (LLM & Sync) =
-        val calls = Replay.attach(callsOf(response), raw.content)
-        val stop  = stopReason(response.stop_reason)
+        val (text, calls) =
+            if structured then structuredResult(response)
+            else (textOf(response), Replay.attach(callsOf(response), raw.content))
+        val stop = stopReason(response.stop_reason)
         // What a ceiling stop MEANS is decided by the eval loop, not here: telling a usable reply apart needs
         // the tool payload, which belongs to the tool loop. The reason rides along so the policy is decided once.
         val surfaced =
@@ -86,10 +114,29 @@ private[completion] object AnthropicCompletion extends Completion:
                 // first sign a provider added vocabulary this decode does not yet understand.
                 case Completion.StopReason.Other(raw) =>
                     Log.debug(s"kyo-ai ${config.provider.name} unrecognized stop reason: $raw")
+                case _ if response.stop_reason.contains("pause_turn") =>
+                    Log.debug(s"kyo-ai ${config.provider.name} stop reason pause_turn read as completed (no server tools are offered)")
                 case _ => Kyo.unit
         val usage = response.usage.fold(AIStats(0L, Absent, 0L, Absent, 1))(usageStats)
-        surfaced.andThen(Completion.Reply(Chunk(AssistantMessage(textOf(response), calls)), stop, usage))
+        surfaced.andThen(Completion.Reply(Chunk(AssistantMessage(text, calls)), stop, usage))
     end usable
+
+    /** The reply to a response-format request, as the result-tool turn the eval loop expects.
+      *
+      * The text IS the result envelope, so it becomes the arguments of one result call (the same `Call` shape a
+      * `tool_use` reply gives) and the message keeps no text of its own. The id is derived from the reply's, so
+      * the call and its synthetic result pair up in the transcript. No reasoning is kept for replay: the turn
+      * held no real `tool_use`. A reply that still carries `tool_use` blocks keeps them as they are; an empty
+      * text gives no call, and the loop's force-result repair covers it.
+      */
+    private def structuredResult(response: Response)(using Frame): (String, Chunk[Call]) =
+        val text = textOf(response)
+        callsOf(response) match
+            case calls if calls.nonEmpty => (text, calls)
+            case _ if text.isEmpty       => ("", Chunk.empty)
+            case _                       => ("", Chunk(Call(CallId(s"${response.id}_result"), Completion.resultToolName, text)))
+        end match
+    end structuredResult
 
     /** This wire reports cache traffic BESIDE input_tokens, so the input total sums all three;
       * creation counts as read (a fresh read that populates the cache), not as cached. Reasoning is
@@ -152,10 +199,12 @@ private[completion] object AnthropicCompletion extends Completion:
         resultSchema: JsonSchema,
         resultTool: Chunk[Tool.internal.Info[?, ?, LLM]]
     )(using Frame): Stream[Completion.StreamElement, Async & Scope & Abort[AIStreamException]] < (LLM & Async & Abort[AIGenException]) =
+        // A response-format request streams its result as text: the parser reads `text_delta` there.
+        val textIsResult = structuredFormat(config, resultTool, Present(resultSchema)).nonEmpty
         Completion.sseFragments(
             config,
             streamRequest(config, context, resultSchema, resultTool),
-            parseDeltaArguments,
+            parseDelta(textIsResult),
             Present(config.effectiveMaxOutputTokens)
         )
     end streamFragments
@@ -188,18 +237,28 @@ private[completion] object AnthropicCompletion extends Completion:
                 )
     end streamRequest
 
-    /** Parses one `/messages` SSE data line. Tool-call arguments arrive as `content_block_delta` events whose
-      * `delta` is an `input_json_delta` carrying a `partial_json` fragment; every other event type
-      * (`message_start`, `content_block_start`, `text_delta`, `message_delta`, `message_stop`, `ping`) carries
-      * no tool-argument fragment. There is no `[DONE]` terminator; the stream ends at `message_stop`.
+    /** Parses one `/messages` SSE data line of a result-tool stream. Tool-call arguments arrive as
+      * `content_block_delta` events whose `delta` is an `input_json_delta` carrying a `partial_json` fragment;
+      * every other event type (`message_start`, `content_block_start`, `text_delta`, `message_delta`,
+      * `message_stop`, `ping`) carries no tool-argument fragment. There is no `[DONE]` terminator; the stream
+      * ends at `message_stop`.
       */
     private[kyo] def parseDeltaArguments(line: String)(using Frame): Result[String, Completion.Delta] =
+        parseDelta(textIsResult = false)(line)
+
+    /** Parses one SSE data line. With `textIsResult` (a response-format request) the result arrives as the
+      * `text` of `text_delta` events instead, and those are the fragments; the rest reads as in
+      * `parseDeltaArguments`.
+      */
+    private[kyo] def parseDelta(textIsResult: Boolean)(line: String)(using Frame): Result[String, Completion.Delta] =
         import internal.*
         Json.decode[StreamEvent](line) match
             case Result.Success(event) =>
                 Result.Success(event.delta match
-                    case Present(d) if d.`type`.contains("input_json_delta") && d.partial_json.exists(_.nonEmpty) =>
+                    case Present(d) if !textIsResult && d.`type`.contains("input_json_delta") && d.partial_json.exists(_.nonEmpty) =>
                         Completion.Delta.Fragment(d.partial_json.getOrElse(""))
+                    case Present(d) if textIsResult && d.`type`.contains("text_delta") && d.text.exists(_.nonEmpty) =>
+                        Completion.Delta.Fragment(d.text.getOrElse(""))
                     case Present(d) if stopReason(d.stop_reason) == Completion.StopReason.MaxOutputTokens =>
                         Completion.Delta.OutputLimit
                     // The final message_delta of a declined request: the stream fails as `read` does.
@@ -228,7 +287,7 @@ private[completion] object AnthropicCompletion extends Completion:
             case _ =>
                 Result.Failure(s"Not a parseable Anthropic streaming event: $line")
         end match
-    end parseDeltaArguments
+    end parseDelta
 
     /** The signed reasoning of a tool turn, kept so the next request can send it back.
       *
@@ -346,8 +405,12 @@ private[completion] object AnthropicCompletion extends Completion:
         ) derives Schema
         case class ToolChoice(`type`: String, name: Maybe[String] = Absent) derives Schema
         case class Thinking(`type`: String, budget_tokens: Maybe[Int] = Absent) derives Schema
-        // The reply's depth on an adaptive entry that declares effort levels (`{"effort":"medium"}`).
-        case class OutputConfig(effort: Maybe[String] = Absent) derives Schema
+        // The reply's depth on an adaptive entry that declares effort levels (`{"effort":"medium"}`), and the
+        // response format of a structured-output request (`{"format":{"type":"json_schema","schema":…}}`).
+        case class OutputConfig(effort: Maybe[String] = Absent, format: Maybe[OutputFormat] = Absent) derives Schema
+        // The schema is the strict form (all-required, `additionalProperties: false`), carried raw like a strict
+        // tool's `input_schema`.
+        case class OutputFormat(`type`: String, schema: Structure.Value) derives Schema
         // The top-level, automatic form of prompt caching: the API places the breakpoint at the end of the
         // cacheable prefix itself, so no block carries its own.
         case class CacheControl(`type`: String = "ephemeral") derives Schema
@@ -376,6 +439,8 @@ private[completion] object AnthropicCompletion extends Completion:
         case class StreamDelta(
             `type`: Maybe[String] = Absent,
             partial_json: Maybe[String] = Absent,
+            // The fragment of a `text_delta`: the result itself on a response-format stream.
+            text: Maybe[String] = Absent,
             stop_reason: Maybe[String] = Absent,
             stop_details: Maybe[StopDetails] = Absent
         ) derives Schema
@@ -484,9 +549,12 @@ private[completion] object AnthropicCompletion extends Completion:
                         case (prev :: rest, msg) if prev.role == msg.role => prev.copy(content = prev.content ++ msg.content) :: rest
                         case (acc, msg)                                   => msg :: acc
                     }.reverse
-                val active   = reasoningActive(config)
+                val active = reasoningActive(config)
+                // The response format replaces the result tool: a request that asks for one offers no tool at all
+                // and forces nothing, whatever the entry's forced-choice rule.
+                val format   = structuredFormat(config, tools, resultSchema)
                 val toolDefs =
-                    if tools.isEmpty then Absent
+                    if tools.isEmpty || format.nonEmpty then Absent
                     else
                         Present(tools.map { t =>
                             val desc = Maybe.when(t.description.nonEmpty)(t.description)
@@ -542,7 +610,7 @@ private[completion] object AnthropicCompletion extends Completion:
                 // (`disabled`) is present yet inactive. An entry whose wire refuses forcing in every state
                 // (`Refused`) never forces: the result tool is offered and the eval loop's repair covers a skip.
                 val toolChoice =
-                    if !config.forcedToolChoice.forces(active) then Maybe.empty[ToolChoice]
+                    if format.nonEmpty || !config.forcedToolChoice.forces(active) then Maybe.empty[ToolChoice]
                     else
                         tools.headMaybe match
                             case Present(tool) if tools.size == 1 && tool.name == Completion.resultToolName =>
@@ -565,7 +633,12 @@ private[completion] object AnthropicCompletion extends Completion:
                 // entry's declared reasoning kind and output maximum.
                 // Effort rides only where the entry is adaptive and declares its levels, on and off alike: it
                 // is the depth of the whole reply, not an activation.
-                val outputConfig = config.resolvedEffort.map(effort => OutputConfig(Present(effort)))
+                // The response format rides the same object, after the effort.
+                val outputFormat = format.map(OutputFormat("json_schema", _))
+                val outputConfig =
+                    Maybe.when(config.resolvedEffort.nonEmpty || outputFormat.nonEmpty)(
+                        OutputConfig(config.resolvedEffort, outputFormat)
+                    )
                 // The cache request. It pays only while each round's body begins with the previous round's
                 // `system`, `tools` and `messages`: everything above is a function of the context and the
                 // config alone (tools in the caller's order, adjacent messages merged the same way, the same

@@ -47,7 +47,7 @@ class AnthropicCompletionTest extends kyo.test.Test[Any]:
         TestCompletionServer.run { server =>
             val config = keyedConfig(server.baseUrl)
             val body   =
-                """{"id":"msg-1","content":[{"type":"text","text":"fine"}],"model":"m","role":"assistant","stop_reason":"pause_turn","stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":1}}"""
+                """{"id":"msg-1","content":[{"type":"text","text":"fine"}],"model":"m","role":"assistant","stop_reason":"a_value_from_later","stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":1}}"""
             server.enqueueBody(body).andThen {
                 Abort.run[AIException](LLM.run(config)(AnthropicCompletion(
                     config,
@@ -1105,7 +1105,7 @@ class AnthropicCompletionTest extends kyo.test.Test[Any]:
             assert(body.contains("\"model\":\"claude-opus-5-5\""), body)
             assert(!body.contains("\"tool_choice\""), s"this wire refuses a forced choice in every state: $body")
             assert(body.contains("\"thinking\":{\"type\":\"adaptive\"}"), body)
-            assert(body.contains("\"output_config\":{\"effort\":\"medium\"}"), body)
+            assert(body.contains("\"output_config\":{\"effort\":\"medium\""), body)
             assert(!body.contains("\"budget_tokens\""), s"the budgeted shape is refused: $body")
             assert(!body.contains("\"strict\":true"), s"reasoning-active: advisory result tool: $body")
         }
@@ -1121,24 +1121,25 @@ class AnthropicCompletionTest extends kyo.test.Test[Any]:
 
     "opus_5_5 at the level xhigh sends that effort, and a word outside the values sends the default" in {
         offBody(Config.Anthropic.opus_5_5.reasoningLevel("xhigh")).map { body =>
-            assert(body.contains("\"output_config\":{\"effort\":\"xhigh\"}"), body)
+            assert(body.contains("\"output_config\":{\"effort\":\"xhigh\""), body)
         }.andThen {
             val unknown = Config.Anthropic.opus_5_5.reasoningLevel("extreme")
             assert(unknown.reasoningMismatch.exists(_.contains("'medium' is sent instead")), s"${unknown.reasoningMismatch}")
             assert(Config.Anthropic.opus_5_5.reasoningLevel("max").reasoningMismatch == Absent)
             offBody(unknown).map { body =>
-                assert(body.contains("\"output_config\":{\"effort\":\"medium\"}"), s"the default rides: $body")
+                assert(body.contains("\"output_config\":{\"effort\":\"medium\""), s"the default rides: $body")
                 assert(!body.contains("extreme"), body)
             }
         }
     }
 
     "haiku_5_5.disableReasoning sends thinking disabled, a forced tool_choice, and its effort" in {
-        offBody(Config.Anthropic.haiku_5_5.disableReasoning).map { body =>
+        // Without its response format (AGT-0207), so the result rides the forced, strict tool as in stage C.
+        offBody(Config.Anthropic.haiku_5_5.disableReasoning.withStructuredOutput(false)).map { body =>
             assert(body.contains("\"thinking\":{\"type\":\"disabled\"}"), body)
             assert(body.contains("\"tool_choice\":{\"type\":\"tool\",\"name\":\"result_tool\"}"), body)
             assert(body.contains("\"strict\":true"), body)
-            assert(body.contains("\"output_config\":{\"effort\":\"medium\"}"), body)
+            assert(body.contains("\"output_config\":{\"effort\":\"medium\""), body)
         }.andThen {
             offBody(Config.Anthropic.haiku_5_5).map { body =>
                 assert(body.contains("\"thinking\":{\"type\":\"adaptive\"}"), body)
@@ -1157,12 +1158,12 @@ class AnthropicCompletionTest extends kyo.test.Test[Any]:
     "sonnet_5_5 and fable_5_2 send their default effort high and never force" in {
         offBody(Config.Anthropic.sonnet_5_5.disableReasoning).map { body =>
             assert(body.contains("\"model\":\"claude-sonnet-5-5\""), body)
-            assert(body.contains("\"output_config\":{\"effort\":\"high\"}"), body)
+            assert(body.contains("\"output_config\":{\"effort\":\"high\""), body)
             assert(!body.contains("\"tool_choice\""), body)
         }.andThen {
             offBody(Config.Anthropic.fable_5_2.disableReasoning).map { body =>
                 assert(body.contains("\"model\":\"claude-fable-5-2\""), body)
-                assert(body.contains("\"output_config\":{\"effort\":\"high\"}"), body)
+                assert(body.contains("\"output_config\":{\"effort\":\"high\""), body)
                 assert(body.contains("\"thinking\":{\"type\":\"adaptive\"}"), body)
                 assert(!body.contains("\"tool_choice\""), body)
             }
@@ -1414,6 +1415,182 @@ class AnthropicCompletionTest extends kyo.test.Test[Any]:
                         assert(caps.size == 1, s"${caps.size}")
                         assert(caps.head.body.contains("\"type\":\"document\""), caps.head.body)
                     }
+                }
+            }
+        }
+    }
+
+    // --- AGT-0207: the final result as a response format, and pause_turn ---
+
+    case class Seven(value: Int) derives Schema
+
+    private val sevenReply =
+        """{"id":"msg-7","content":[{"type":"text","text":"{\"value\":7}"}],"model":"m","role":"assistant","stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":5}}"""
+
+    private def outputConfigOf(body: String): Maybe[Structure.Value] = topLevel(body, "output_config")
+
+    private def memberOf(value: Structure.Value, name: String): Maybe[Structure.Value] =
+        value match
+            case Structure.Value.Record(fields) => Maybe.fromOption(fields.collectFirst { case (`name`, v) => v })
+            case _                              => Absent
+
+    "opus_5_5 with a result schema and no other tool asks for the json_schema format and offers no tool" in {
+        TestCompletionServer.run { server =>
+            val config = Config.Anthropic.opus_5_5.apiKey("test-key").apiUrl(server.baseUrl)
+            server.enqueueBody(sevenReply).andThen {
+                LLM.run(config)(AnthropicCompletion(
+                    config,
+                    Context.empty.userMessage("seven?"),
+                    Tool.internal.resultToolDefinition.infos,
+                    Present(Json.jsonSchema[Seven])
+                )).map { reply =>
+                    server.captured.map { caps =>
+                        val body = caps.head.body
+                        assert(topLevel(body, "tools") == Absent, s"the format replaces the result tool: $body")
+                        assert(topLevel(body, "tool_choice") == Absent, body)
+                        val format = outputConfigOf(body).flatMap(memberOf(_, "format"))
+                        assert(format.flatMap(memberOf(_, "type")) == Present(Structure.Value.Str("json_schema")), body)
+                        assert(
+                            format.flatMap(memberOf(_, "schema")).flatMap(memberOf(_, "additionalProperties")) ==
+                                Present(Structure.Value.Bool(false)),
+                            s"the strict form of the schema: $body"
+                        )
+                        assert(
+                            outputConfigOf(body).flatMap(memberOf(_, "effort")) == Present(Structure.Value.Str("medium")),
+                            s"the effort rides beside the format: $body"
+                        )
+                        val calls = reply.messages.collect { case AssistantMessage(_, calls) => calls }.flatten
+                        assert(calls.size == 1, s"one call: $calls")
+                        assert(calls.head.function == Completion.resultToolName, s"${calls.head}")
+                        assert(calls.head.arguments == """{"value":7}""", s"${calls.head}")
+                        assert(
+                            reply.messages.collect { case AssistantMessage(text, _) => text } == Chunk(""),
+                            s"the text is the call, not also a message text: ${reply.messages}"
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    "opus_5_5: a generation without user tools completes through the response format" in {
+        val text =
+            """{"id":"msg-8","content":[{"type":"thinking","thinking":"","signature":"s"},{"type":"text","text":"{\"resultValue\":{\"reasoning\":\"r\",\"answer\":7}}"}],"model":"m","role":"assistant","stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":5}}"""
+        TestCompletionServer.run { server =>
+            val config = Config.Anthropic.opus_5_5.apiKey("test-key").apiUrl(server.baseUrl)
+            server.enqueueBody(text).andThen {
+                LLM.run(config)(AI.gen[MathAnswer]).map { answer =>
+                    server.captured.map { caps =>
+                        assert(answer == MathAnswer("r", 7), s"$answer")
+                        assert(caps.size == 1, s"one request, no repair: ${caps.size}")
+                        assert(caps.head.body.contains("\"format\":{\"type\":\"json_schema\""), caps.head.body)
+                    }
+                }
+            }
+        }
+    }
+
+    "opus_5_5 with one more tool on offer sends the stage C body: tools offered, no format" in {
+        TestCompletionServer.run { server =>
+            val config = Config.Anthropic.opus_5_5.apiKey("test-key").apiUrl(server.baseUrl)
+            val lookup = Tool.init[LookupInput]("lookup", "looks a word up")(in => in.q.length)
+            server.enqueueBody(resultReply).andThen {
+                LLM.run(config)(AI.enable(lookup)(AI.gen[MathAnswer])).andThen(server.captured).map { caps =>
+                    val body = caps.head.body
+                    assert(topLevel(body, "tools").nonEmpty, body)
+                    assert(!body.contains("\"format\""), s"another tool keeps the tool path: $body")
+                    assert(body.contains("\"output_config\":{\"effort\":\"medium\"}"), body)
+                    assert(!body.contains("\"tool_choice\""), body)
+                }
+            }
+        }
+    }
+
+    "opus_4_8 is unchanged: no format; disableReasoning still forces the result tool" in {
+        offBody(Config.Anthropic.opus_4_8).map { body =>
+            assert(!body.contains("\"format\""), body)
+            assert(topLevel(body, "tools").nonEmpty, body)
+            assert(!body.contains("\"tool_choice\""), s"reasoning-active: the advisory result tool: $body")
+        }.andThen {
+            offBody(Config.Anthropic.opus_4_8.disableReasoning).map { body =>
+                assert(!body.contains("\"format\""), body)
+                assert(body.contains("\"tool_choice\":{\"type\":\"tool\",\"name\":\"result_tool\"}"), body)
+            }
+        }
+    }
+
+    "an entry without structuredOutput keeps the tool path on the same request" in {
+        offBody(Config.Anthropic.opus_5_5.withStructuredOutput(false)).map { body =>
+            assert(!body.contains("\"format\""), body)
+            assert(topLevel(body, "tools").nonEmpty, body)
+        }
+    }
+
+    "a schema with no strict form keeps the advisory tool path" in {
+        // A map-valued field has no strict form (`StrictSchema.result(_, allowMaps = false)` fails).
+        TestCompletionServer.run { server =>
+            val config = Config.Anthropic.opus_5_5.apiKey("test-key").apiUrl(server.baseUrl)
+            server.enqueueBody(sevenReply).andThen {
+                LLM.run(config)(AnthropicCompletion(
+                    config,
+                    Context.empty.userMessage("counts?"),
+                    Tool.internal.resultToolDefinition.infos,
+                    Present(Json.jsonSchema[Map[String, Int]])
+                )).andThen(server.captured).map { caps =>
+                    val body = caps.head.body
+                    assert(!body.contains("\"format\""), body)
+                    assert(topLevel(body, "tools").nonEmpty, body)
+                }
+            }
+        }
+    }
+
+    "streaming: text_delta fragments of a response-format stream concatenate to the result" in {
+        val pieces = List("{\"resultValue\":", "\"hel", "lo\"}")
+        val lines  = pieces.map(p =>
+            s"""{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":${Json.encode(p)}}}"""
+        )
+        val frags = lines.map(AnthropicCompletion.parseDelta(textIsResult = true)(_)).collect {
+            case Result.Success(Completion.Delta.Fragment(f)) => f
+        }
+        assert(frags.mkString == "{\"resultValue\":\"hello\"}", s"$frags")
+        // The tool-argument stream still ignores text, and the text stream ignores tool arguments.
+        assert(lines.map(AnthropicCompletion.parseDeltaArguments).forall(_ == Result.Success(Completion.Delta.Skip)))
+        val toolDelta =
+            """{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"x\":1}"}}"""
+        assert(AnthropicCompletion.parseDelta(textIsResult = true)(toolDelta) == Result.Success(Completion.Delta.Skip))
+    }
+
+    "streaming: opus_5_5 sends the format and streams the result from text deltas" in {
+        val events = Chunk(
+            """{"type":"message_start","message":{"usage":{"input_tokens":10}}}""",
+            """{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"{\"resultValue\":\"hel"}}""",
+            """{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"lo\"}"}}""",
+            """{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}}"""
+        )
+        TestCompletionServer.runStreaming { server =>
+            val config = Config.Anthropic.opus_5_5.apiKey("test-key").apiUrl(server.baseUrl)
+            server.enqueueStream(events).andThen {
+                LLM.run(config)(AI.stream[String].map(_.run)).map { chunks =>
+                    server.captured.map { caps =>
+                        assert(chunks.mkString == "hello", s"$chunks")
+                        val body = caps.head.body
+                        assert(body.contains("\"format\":{\"type\":\"json_schema\""), body)
+                        assert(topLevel(body, "tools") == Absent, body)
+                    }
+                }
+            }
+        }
+    }
+
+    "a reply with stop_reason pause_turn is Completed" in {
+        TestCompletionServer.run { server =>
+            val config = keyedConfig(server.baseUrl)
+            val body   =
+                """{"id":"msg-1","content":[{"type":"text","text":"fine"}],"model":"m","role":"assistant","stop_reason":"pause_turn","stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":1}}"""
+            server.enqueueBody(body).andThen {
+                LLM.run(config)(AnthropicCompletion(config, Context.empty.userMessage("hi"), Chunk.empty)).map { reply =>
+                    assert(reply.stopReason == Completion.StopReason.Completed, s"${reply.stopReason}")
                 }
             }
         }

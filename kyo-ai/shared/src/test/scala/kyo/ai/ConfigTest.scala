@@ -285,6 +285,42 @@ class ConfigTest extends kyo.test.Test[Any]:
         assert(opus.modelName("claude-opus-4-8-snapshot").promptCaching, "modelName keeps the provider and the switch")
     }
 
+    "structuredOutput is declared by the four current Anthropic entries and by no other entry; model resets it" in {
+        val declared = Set("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2")
+        Config.Provider.all.foreach { p =>
+            p.entries.foreach { entry =>
+                assert(
+                    entry.structuredOutput == (p.eq(Config.Anthropic) && declared.contains(entry.modelName)),
+                    s"${p.name}/${entry.modelName}"
+                )
+            }
+        }
+        val opus = Config.Anthropic.opus_5_5
+        assert(opus.modelName("claude-opus-5-5-snapshot").structuredOutput, "modelName keeps the model facts")
+        val reAimed =
+            opus.model(
+                Config.Anthropic,
+                "claude-x",
+                1000,
+                Config.OutputMaximum.Verified(100),
+                Config.ReasoningEncoding.Unavailable,
+                true,
+                false
+            )
+        assert(!reAimed.structuredOutput, "model resets it with the other model facts")
+        val stated = opus.model(
+            Config.Anthropic,
+            "claude-x",
+            1000,
+            Config.OutputMaximum.Verified(100),
+            Config.ReasoningEncoding.Unavailable,
+            true,
+            false,
+            structuredOutput = true
+        )
+        assert(stated.structuredOutput, "an entry states it")
+    }
+
     "documents are read by every Anthropic entry and by no other provider's; an entry can state otherwise" in {
         Config.Provider.all.foreach { p =>
             assert(p.acceptsDocuments == (p eq Config.Anthropic), s"${p.name}: the provider default")
