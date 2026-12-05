@@ -332,6 +332,8 @@ object Completion:
         case Usage(stats: AIStats)
         case Skip
         case OutputLimit
+        // The provider declined the request; the stream fails with `AIRefusalException`.
+        case Refused(category: Maybe[String], explanation: Maybe[String])
     end Delta
 
     /** The provider-specific pieces of a streaming completion request: endpoint URL, headers, and body. */
@@ -433,6 +435,12 @@ object Completion:
                                                                             config.provider.name,
                                                                             config.modelName,
                                                                             outputLimit
+                                                                        ))
+                                                                    case Result.Success(Delta.Refused(category, explanation)) =>
+                                                                        Abort.fail(AIRefusalException(
+                                                                            config.provider.name,
+                                                                            category,
+                                                                            explanation
                                                                         ))
                                                                     case Result.Failure(err) => Abort.fail(AIStreamDeltaException(err))
                                                         end match

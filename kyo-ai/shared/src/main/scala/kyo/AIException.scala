@@ -18,7 +18,7 @@ package kyo
   * auth, throttle, transport, outage), which retrying the same request cannot get past.
   * [[kyo.AITransientException]] refines that to the provider failures that are temporary by nature
   * (transport, transient outage, throttle), which `LLM.gen` retries with backoff. The response-side failures
-  * (decode, per-call timeout, request rejection, harness) are neither.
+  * (decode, per-call timeout, request rejection, refusal, harness) are neither.
   */
 sealed abstract class AIException(message: String, cause: String | Throwable = "")(using Frame)
     extends KyoException(message, cause)
@@ -137,6 +137,19 @@ case class AIToolCallRejectedException(provider: String, detail: String)(using F
   */
 case class AIRequestRejectedException(provider: String, status: Int, detail: String)(using Frame)
     extends AIException(s"$provider rejected the request ($status): $detail") with AIGenException with AIStreamException
+
+/** The provider declined to answer: a successful response whose termination field says the model refused
+  * (on the Anthropic wire, `stop_reason: "refusal"` with its `stop_details`). The reply carries no usable
+  * content, and reading it as an empty answer would send the eval loop to repair or retry a request the
+  * provider has already turned down.
+  *
+  * `category` and `explanation` are the provider's own, each `Absent` when the reply states none. NOT
+  * transient: the same request is declined again, so it surfaces without retry. In both failure sets.
+  */
+case class AIRefusalException(provider: String, category: Maybe[String], explanation: Maybe[String])(using Frame)
+    extends AIException(
+        s"$provider declined the request" + category.fold("")(c => s" ($c)") + explanation.fold("")(e => s": $e")
+    ) with AIGenException with AIStreamException
 
 /** A completion call did not finish within its configured `timeout`. The deadline covers the call's
   * retries, so this is the call's own failure (skip or score it) and NOT transient: retrying it would

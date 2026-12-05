@@ -979,4 +979,123 @@ class AnthropicCompletionTest extends kyo.test.Test[Any]:
         }
     }
 
+    // --- AGT-0203: "off" as each entry states it, and a refusal is a failure ---
+
+    private val resultReply =
+        """{"id":"m1","content":[{"type":"tool_use","id":"r1","name":"result_tool","input":{"resultValue":{"reasoning":"because","answer":42}}}],"model":"m","role":"assistant","stop_reason":"tool_use","stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":5}}"""
+
+    /** The body of the one request a generation of `entry` sends. */
+    private def offBody(entry: Config)(using Frame) =
+        TestCompletionServer.run { server =>
+            val config = entry.apiKey("test-key").apiUrl(server.baseUrl)
+            server.enqueueBody(resultReply).andThen {
+                LLM.run(config)(AI.gen[MathAnswer]).andThen(server.captured.map(_.head.body))
+            }
+        }
+
+    /** The headers `entry` sends (the stream request shares them with `fetch`). */
+    private def headersOf(entry: Config)(using Frame): Seq[(String, String)] < Abort[AIStreamException] =
+        AnthropicCompletion.streamRequest(
+            entry.apiKey("test-key"),
+            Context.empty.userMessage("hi"),
+            Json.jsonSchema[String],
+            Chunk.empty
+        ).map(_.headers)
+
+    "sonnet_5 with reasoning off sends thinking disabled beside the forced, strict result tool" in {
+        offBody(Config.Anthropic.sonnet_5.disableReasoning).map { body =>
+            assert(body.contains("\"thinking\":{\"type\":\"disabled\"}"), s"an omitted field would run adaptive thinking: $body")
+            assert(
+                body.contains("\"tool_choice\":{\"type\":\"tool\",\"name\":\"result_tool\"}"),
+                s"off restores the forced result tool: $body"
+            )
+            assert(body.contains("\"strict\":true"), s"off restores strict decoding: $body")
+        }.andThen {
+            Abort.run[AIStreamException](headersOf(Config.Anthropic.sonnet_5.disableReasoning)).map {
+                case Result.Success(headers) =>
+                    assert(!headers.exists(_._1 == "anthropic-beta"), s"an off field is no activation: $headers")
+                case other => fail(s"expected the request, got: $other")
+            }
+        }
+    }
+
+    "fable_5 cannot switch reasoning off: disableReasoning sends the reasoning-on request" in {
+        offBody(Config.Anthropic.fable_5.disableReasoning).map { body =>
+            assert(body.contains("\"thinking\":{\"type\":\"adaptive\"}"), s"the model reasons, so the request says so: $body")
+            assert(!body.contains("\"tool_choice\""), s"no forced tool_choice beside thinking: $body")
+            assert(!body.contains("\"strict\":true"), s"no strict decoding beside thinking: $body")
+            assert(!body.contains("\"temperature\""), s"no temperature beside thinking: $body")
+        }.andThen {
+            Abort.run[AIStreamException](headersOf(Config.Anthropic.fable_5.disableReasoning)).map {
+                case Result.Success(headers) =>
+                    assert(
+                        headers.contains("anthropic-beta" -> "interleaved-thinking-2025-05-14"),
+                        s"reasoning-active sends the interleaved beta: $headers"
+                    )
+                case other => fail(s"expected the request, got: $other")
+            }
+        }
+    }
+
+    "fable_5 asked not to reason is warned, sonnet_5 is not" in {
+        assert(Config.Anthropic.fable_5.disableReasoning.reasoningMismatch.exists(_.contains("cannot switch reasoning off")))
+        assert(Config.Anthropic.sonnet_5.disableReasoning.reasoningMismatch == Absent)
+        assert(Config.Anthropic.opus_4_8.disableReasoning.reasoningMismatch == Absent)
+    }
+
+    "opus_4_8 with reasoning off still omits the thinking field" in {
+        offBody(Config.Anthropic.opus_4_8.disableReasoning).map { body =>
+            assert(!body.contains("\"thinking\""), s"absence is off on this entry: $body")
+            assert(body.contains("\"tool_choice\":{\"type\":\"tool\",\"name\":\"result_tool\"}"), body)
+        }
+    }
+
+    "a refusal fails the generation with AIRefusalException after exactly one request" in {
+        val refused =
+            """{"id":"m1","content":[],"model":"m","role":"assistant","stop_reason":"refusal","stop_sequence":null,"stop_details":{"type":"refusal","category":"cyber","explanation":null},"usage":{"input_tokens":10,"output_tokens":0}}"""
+        TestCompletionServer.run { server =>
+            val config = keyedConfig(server.baseUrl)
+            // A second answer is queued so a retry or a repair turn would succeed and show itself.
+            server.enqueueBody(refused).andThen(server.enqueueBody(resultReply)).andThen {
+                Abort.run[AIGenException](LLM.run(config)(AI.gen[MathAnswer])).map { outcome =>
+                    server.captured.map { caps =>
+                        outcome match
+                            case Result.Failure(e: AIRefusalException) =>
+                                assert(e.category == Present("cyber"), s"the category rides: $e")
+                                assert(e.explanation == Absent, s"a null explanation is absent: $e")
+                                assert(e.provider == "Anthropic", e.provider)
+                            case other => fail(s"a refusal must be AIRefusalException, got: $other")
+                        end match
+                        assert(caps.size == 1, s"a declined request is neither retried nor repaired: ${caps.size} requests")
+                    }
+                }
+            }
+        }
+    }
+
+    "streaming: a refusal message_delta is its own outcome, carrying the details" in {
+        val line =
+            """{"type":"message_delta","delta":{"stop_reason":"refusal","stop_sequence":null,"stop_details":{"type":"refusal","category":"cyber","explanation":"declined"}},"usage":{"output_tokens":0}}"""
+        assert(
+            AnthropicCompletion.parseDeltaArguments(line) ==
+                Result.Success(Completion.Delta.Refused(Present("cyber"), Present("declined")))
+        )
+    }
+
+    "streaming: a refused stream fails with AIRefusalException" in {
+        val events = Chunk(
+            """{"type":"message_start","message":{"usage":{"input_tokens":10}}}""",
+            """{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"category":"cyber"}},"usage":{"output_tokens":0}}"""
+        )
+        TestCompletionServer.runStreaming { server =>
+            val config = keyedConfig(server.baseUrl)
+            server.enqueueStream(events).andThen {
+                Abort.run[AIStreamException | AIGenException](Scope.run(LLM.run(config)(AI.stream[String].map(_.run)))).map {
+                    case Result.Failure(e: AIRefusalException) => assert(e.category == Present("cyber"), s"$e")
+                    case other                                 => fail(s"a refused stream must fail typed, got: $other")
+                }
+            }
+        }
+    }
+
 end AnthropicCompletionTest

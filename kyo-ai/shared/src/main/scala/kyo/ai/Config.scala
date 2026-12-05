@@ -209,6 +209,13 @@ final case class Config private (
                                 s"$named was asked not to reason, but its endpoint cannot disable reasoning: " +
                                     s"level '$lowest' is sent instead and the model will still reason"
                             )
+                        // A model that always reasons: the request goes out as a reasoning-on request.
+                        case Config.ReasoningOff.CannotSwitchOff =>
+                            val named = if modelName.nonEmpty then modelName else s"${provider.name}'s default model"
+                            Present(
+                                s"$named was asked not to reason, but this model cannot switch reasoning off: " +
+                                    "the request is sent as with reasoning on and the model will still reason"
+                            )
                         case _ => Absent
         else
             reasoningAmount.flatMap { stated =>
@@ -645,6 +652,16 @@ object Config:
           * field set and refuse every word for none by name.
           */
         case CannotDisable(lowest: String)
+
+        /** This model cannot run without reasoning, and its wire has no level to fall back to.
+          *
+          * The request for off is built exactly as a reasoning-on request: it counts as reasoning-active, so
+          * it carries the activation field and none of what reasoning forbids beside it (a forced tool
+          * choice, strict decoding, a temperature). A caller asking for off is warned once per generation
+          * that the ask cannot be honored. Distinct from [[CannotDisable]], which names a graded wire's least
+          * level: here there is nothing to send but the ordinary activation.
+          */
+        case CannotSwitchOff
     end ReasoningOff
 
     /** Which request field an endpoint reads the output ceiling from.
@@ -675,7 +692,8 @@ object Config:
       *   2. Which effort levels are accepted, and which are refused BY NAME? The accepted set is `values`;
       *      an undocumented word the endpoint tolerates is not a `value`, since it can map to anything.
       *   3. What actually disables reasoning: omission (`Omit`), a thinking-disabled object
-      *      (`ThinkingDisabled`), a level word (`Level(word)`), or nothing (`CannotDisable(lowest)`)?
+      *      (`ThinkingDisabled`), a level word (`Level(word)`), or nothing (`CannotDisable(lowest)` on a graded
+      *      wire, `CannotSwitchOff` where there is no level to fall back to)?
       *   4. A forced tool choice with reasoning active: honored (`Honored`) or refused
       *      (`RefusedWhileReasoning`)?
       *   5. Two system messages: do both bill input tokens (`AllDelivered`), or only one (`FirstOnly`)?
@@ -788,7 +806,10 @@ object Config:
             outputMaximum = OutputMaximum.Verified(128000),
             ReasoningEncoding.Adaptive,
             acceptsTemperature = false,
-            acceptsImages = true
+            acceptsImages = true,
+            // An omitted field runs adaptive thinking on this model, and the explicit off object is
+            // refused: it cannot run without reasoning (API reference 2026-11, not measured).
+            reasoningOff = Present(ReasoningOff.CannotSwitchOff)
         )
         val sonnet_5: Config = catalog(
             this,
@@ -797,7 +818,10 @@ object Config:
             outputMaximum = OutputMaximum.Verified(128000),
             ReasoningEncoding.Adaptive,
             acceptsTemperature = false,
-            acceptsImages = true
+            acceptsImages = true,
+            // An omitted field runs adaptive thinking on this model; off is the explicit
+            // `{"type":"disabled"}` (API reference 2026-11, not measured).
+            reasoningOff = Present(ReasoningOff.ThinkingDisabled)
         )
         def default: Config                     = opus_4_8
         private[kyo] val entries: Chunk[Config] =

@@ -48,9 +48,32 @@ private[completion] object AnthropicCompletion extends Completion:
             case Present(other) => Completion.StopReason.Other(other)
             case Absent         => Completion.StopReason.Completed
 
+    /** Whether a request on this config reasons: what the caller asked, or a model that cannot stop.
+      *
+      * The one place the condition lives. The activation field, the forced tool choice, strict decoding, the
+      * temperature and the interleaved-thinking header all read it, so an entry that cannot switch reasoning
+      * off gets a request built exactly as a reasoning-on request, and none of them can disagree. An entry
+      * that does not reason at all is never active, whatever the caller asked.
+      */
+    private[completion] def reasoningActive(config: Config): Boolean =
+        config.modelReasoning != Config.ReasoningEncoding.Unavailable &&
+            (config.reasoningEnabled || config.reasoningOff == Config.ReasoningOff.CannotSwitchOff)
+
+    /** The provider declined the request: a typed failure, never an empty usable reply. */
+    private def refusal(config: Config, details: Maybe[StopDetails])(using Frame): AIRefusalException =
+        AIRefusalException(config.provider.name, details.flatMap(_.category), details.flatMap(_.explanation))
+
     private def read(config: Config, response: Response, raw: RawReply)(using
         Frame
     ): Completion.Reply < (LLM & Sync & Abort[AIGenException]) =
+        response.stop_reason match
+            // A declined request carries nothing to act on; the loop must not repair or retry it.
+            case Present("refusal") => Abort.fail(refusal(config, response.stop_details))
+            case _                  => usable(config, response, raw)
+
+    private def usable(config: Config, response: Response, raw: RawReply)(using
+        Frame
+    ): Completion.Reply < (LLM & Sync) =
         val calls = Replay.attach(callsOf(response), raw.content)
         val stop  = stopReason(response.stop_reason)
         // What a ceiling stop MEANS is decided by the eval loop, not here: telling a usable reply apart needs
@@ -64,7 +87,7 @@ private[completion] object AnthropicCompletion extends Completion:
                 case _ => Kyo.unit
         val usage = response.usage.fold(AIStats(0L, Absent, 0L, Absent, 1))(usageStats)
         surfaced.andThen(Completion.Reply(Chunk(AssistantMessage(textOf(response), calls)), stop, usage))
-    end read
+    end usable
 
     /** This wire reports cache traffic BESIDE input_tokens, so the input total sums all three;
       * creation counts as read (a fresh read that populates the cache), not as cached. Reasoning is
@@ -102,7 +125,7 @@ private[completion] object AnthropicCompletion extends Completion:
                     "content-type"      -> "application/json",
                     "x-api-key"         -> key.reveal,
                     "anthropic-version" -> "2023-06-01"
-                ) ++ (if req.thinking.isDefined then Seq("anthropic-beta" -> "interleaved-thinking-2025-05-14") else Seq.empty)
+                ) ++ (if reasoningActive(config) then Seq("anthropic-beta" -> "interleaved-thinking-2025-05-14") else Seq.empty)
                 val url = s"${config.apiUrl.stripSuffix("/")}/messages"
                 HttpClient.withConfig(_.timeout(config.timeout)) {
                     Completion.post(config, url, Json.encode(req), headers)
@@ -155,7 +178,7 @@ private[completion] object AnthropicCompletion extends Completion:
                         "content-type"      -> "application/json",
                         "x-api-key"         -> key.reveal,
                         "anthropic-version" -> "2023-06-01"
-                    ) ++ (if req.thinking.isDefined then Seq("anthropic-beta" -> "interleaved-thinking-2025-05-14") else Seq.empty)
+                    ) ++ (if reasoningActive(config) then Seq("anthropic-beta" -> "interleaved-thinking-2025-05-14") else Seq.empty)
                 Completion.StreamRequest(
                     s"${config.apiUrl.stripSuffix("/")}/messages",
                     headers,
@@ -177,6 +200,9 @@ private[completion] object AnthropicCompletion extends Completion:
                         Completion.Delta.Fragment(d.partial_json.getOrElse(""))
                     case Present(d) if stopReason(d.stop_reason) == Completion.StopReason.MaxOutputTokens =>
                         Completion.Delta.OutputLimit
+                    // The final message_delta of a declined request: the stream fails as `read` does.
+                    case Present(d) if d.stop_reason.contains("refusal") =>
+                        Completion.Delta.Refused(d.stop_details.flatMap(_.category), d.stop_details.flatMap(_.explanation))
                     case _ =>
                         // Usage arrives split: message_start embeds the input side, message_delta the final
                         // output count. Each side is emitted as a DISJOINT partial (the input partial zeroes
@@ -337,7 +363,8 @@ private[completion] object AnthropicCompletion extends Completion:
         case class StreamDelta(
             `type`: Maybe[String] = Absent,
             partial_json: Maybe[String] = Absent,
-            stop_reason: Maybe[String] = Absent
+            stop_reason: Maybe[String] = Absent,
+            stop_details: Maybe[StopDetails] = Absent
         ) derives Schema
         // message_start embeds the message object whose usage carries the input side; message_delta
         // carries an event-level usage with the final output count. Both are decoded tolerantly.
@@ -361,8 +388,11 @@ private[completion] object AnthropicCompletion extends Completion:
             role: String,
             stop_reason: Maybe[String],
             stop_sequence: Maybe[String],
-            usage: Maybe[Usage]
+            usage: Maybe[Usage],
+            stop_details: Maybe[StopDetails] = Absent
         ) derives Schema
+        // Why a reply stopped where `stop_reason` alone does not say (a refusal's category and explanation).
+        case class StopDetails(category: Maybe[String] = Absent, explanation: Maybe[String] = Absent) derives Schema
         // The same reply body, its content blocks undecoded.
         case class RawReply(content: List[Structure.Value]) derives Schema
 
@@ -435,6 +465,7 @@ private[completion] object AnthropicCompletion extends Completion:
                         case (prev :: rest, msg) if prev.role == msg.role => prev.copy(content = prev.content ++ msg.content) :: rest
                         case (acc, msg)                                   => msg :: acc
                     }.reverse
+                val active   = reasoningActive(config)
                 val toolDefs =
                     if tools.isEmpty then Absent
                     else
@@ -442,7 +473,7 @@ private[completion] object AnthropicCompletion extends Completion:
                             val desc = Maybe.when(t.description.nonEmpty)(t.description)
                             if t.name == Completion.resultToolName then
                                 val raw = resultSchema.getOrElse(t.wireInputSchema)
-                                if config.reasoningEnabled then
+                                if active then
                                     // Extended thinking is incompatible with strict grammar-constrained decoding:
                                     // the combination slows a call from ~3s to ~30s+ (the constrained decoder
                                     // fights the thinking pass). So the schema is advisory here with every property
@@ -468,9 +499,9 @@ private[completion] object AnthropicCompletion extends Completion:
                 //
                 // The shape follows the entry's declared encoding: a token budget rides the bounded form, a
                 // self-sized entry the adaptive form. The encodings this wire has no field for send no
-                // activation, so their turns stay forced.
+                // activation, so their turns stay forced. Off is the entry's own statement of it.
                 val thinking =
-                    if !config.reasoningEnabled then Maybe.empty[Thinking]
+                    if !active then off(config)
                     else
                         config.modelReasoning match
                             case Config.ReasoningEncoding.TokenBudget =>
@@ -488,10 +519,10 @@ private[completion] object AnthropicCompletion extends Completion:
                 // Same rule as the OpenAI family: unforced iff the request is reasoning-active AND this entry
                 // declares its wire refuses the pair. "Active" is derived from the request, not the thinking
                 // field: reading activity directly closes the hole a Managed-style entry would open (thinking
-                // empty yet reasoning on) rather than forcing a request it reasons on.
-                val reasoningActive = config.reasoningEnabled && config.modelReasoning != Config.ReasoningEncoding.Unavailable
-                val toolChoice      =
-                    if reasoningActive && config.forcedToolChoice == Config.ForcedToolChoice.RefusedWhileReasoning then
+                // empty yet reasoning on) rather than forcing a request it reasons on, and an off field
+                // (`disabled`) is present yet inactive.
+                val toolChoice =
+                    if active && config.forcedToolChoice == Config.ForcedToolChoice.RefusedWhileReasoning then
                         Maybe.empty[ToolChoice]
                     else
                         tools.headMaybe match
@@ -508,13 +539,29 @@ private[completion] object AnthropicCompletion extends Completion:
                 // A configured temperature reaches the wire only with thinking off (Anthropic requires
                 // temperature 1 with thinking) and only when the entry declares the model accepts the parameter.
                 val temperature =
-                    if thinking.isDefined || !config.modelAcceptsTemperature then Absent
+                    if active || !config.modelAcceptsTemperature then Absent
                     else config.temperature
                 // Thinking tokens count toward max_tokens, so max_tokens MUST exceed the thinking budget (with
                 // output room) or the request is refused. Config.effectiveMaxOutputTokens sizes it from the
                 // entry's declared reasoning kind and output maximum.
                 Request(config.modelName, messages, system, config.effectiveMaxOutputTokens, temperature, toolDefs, toolChoice, thinking)
             end apply
+
+            /** "Do not reason", as the entry states it on this wire. An entry that does not reason sends
+              * nothing: the state already holds.
+              */
+            private def off(config: Config): Maybe[Thinking] =
+                if config.modelReasoning == Config.ReasoningEncoding.Unavailable then Absent
+                else
+                    config.reasoningOff match
+                        case Config.ReasoningOff.ThinkingDisabled => Present(Thinking("disabled"))
+                        // Absence is off on this entry.
+                        case Config.ReasoningOff.Omit => Absent
+                        // Other wires' encodings: this wire has no field for them, so nothing rides.
+                        case Config.ReasoningOff.Level(_) | Config.ReasoningOff.EnvSwitch | Config.ReasoningOff.CannotDisable(_) =>
+                            Absent
+                        // Unreached: such an entry is always reasoning-active.
+                        case Config.ReasoningOff.CannotSwitchOff => Absent
         end Request
 
     end internal

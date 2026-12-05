@@ -613,4 +613,24 @@ class ConfigTest extends kyo.test.Test[Any]:
         }
     }
 
+    "the Anthropic entries state off as their model needs it (AGT-0203)" in {
+        // An omitted field is no thinking on the older models; on sonnet_5 it runs adaptive thinking, so
+        // off is the explicit object; fable_5 cannot run without thinking at all.
+        assert(Config.Anthropic.opus_4_8.reasoningOff == Config.ReasoningOff.Omit)
+        assert(Config.Anthropic.sonnet_4_6.reasoningOff == Config.ReasoningOff.Omit)
+        assert(Config.Anthropic.haiku_4_5.reasoningOff == Config.ReasoningOff.Omit)
+        assert(Config.Anthropic.sonnet_5.reasoningOff == Config.ReasoningOff.ThinkingDisabled)
+        assert(Config.Anthropic.fable_5.reasoningOff == Config.ReasoningOff.CannotSwitchOff)
+        // The declaration survives a re-declare, like every other off encoding.
+        assert(Config.Anthropic.fable_5.reasoningOff(Config.ReasoningOff.Omit).reasoningOff == Config.ReasoningOff.Omit)
+    }
+
+    "an entry that cannot switch reasoning off reports the ask, and only while reasoning is off" in {
+        val fable = Config.Anthropic.fable_5
+        assert(fable.reasoningMismatch == Absent, "reasoning on states nothing to report")
+        val warned = fable.disableReasoning.reasoningMismatch
+        assert(warned.exists(_.contains("claude-fable-5")), s"names the model: $warned")
+        assert(warned.exists(_.contains("cannot switch reasoning off")), s"says why: $warned")
+    }
+
 end ConfigTest
